@@ -13,6 +13,7 @@
 #include "ulp_main.h"
 #include "driver/rtc_io.h"
 #include "driver/gpio.h"
+
 #include "battery.h"
 
 extern const uint8_t ulp_main_bin_start[] asm("_binary_ulp_main_bin_start");
@@ -29,11 +30,13 @@ extern const uint8_t ulp_main_bin_end[]   asm("_binary_ulp_main_bin_end");
 #define BATTERY_SENSOR_ID           "esp32s2_gas_meter_battery"
 #define BATTERY_VOLTAGE_SENSOR_ID   "esp32s2_gas_meter_battery_voltage"
 #define RSSI_SENSOR_ID              "esp32s2_gas_meter_rssi"
+#define HANG_CNT_SENSOR_ID          "esp32s2_gas_meter_hang_cnt"
 #define STATE_TOPIC                 "gas-meter/" SENSOR_ID "/state"
 #define CONFIG_TOPIC                "homeassistant/device/" DEVICE_ID "/config"
 #define BATTERY_STATE_TOPIC         "gas-meter/" BATTERY_SENSOR_ID "/state"
 #define BATTERY_VOLTAGE_STATE_TOPIC "gas-meter/" BATTERY_VOLTAGE_SENSOR_ID "/state"
 #define RSSI_STATE_TOPIC            "gas-meter/" RSSI_SENSOR_ID "/state"
+#define HANG_CNT_STATE_TOPIC        "gas-meter/" HANG_CNT_SENSOR_ID "/state"
 
 static int8_t rssi_value = 0;
 static uint16_t dcs_msg_id = 0;
@@ -41,15 +44,18 @@ static uint16_t st_msg_id = 0;
 static uint16_t battery_msg_id = 0;
 static uint16_t battery_voltage_msg_id = 0;
 static uint16_t rssi_msg_id = 0;
+static uint16_t hang_cnt_msg_id = 0;
 static EventGroupHandle_t mqtt_event_group;
 #define MQTT_PUBLISHED_DSC_MSG BIT0
 #define MQTT_PUBLISHED_ST_MSG BIT1
 #define MQTT_PUBLISHED_BATTERY_MSG BIT2
 #define MQTT_PUBLISHED_RSSI_MSG BIT3
 #define MQTT_PUBLISHED_BATTERY_VOLTAGE_MSG BIT4
+#define MQTT_PUBLISHED_HANG_CNT_MSG BIT5
 #define RESET_BUTTON_GPIO GPIO_NUM_0  // BOOT button on S2 Mini
 
-// ...existing code...
+static uint32_t last_ulp_heartbeat = 0;
+static uint16_t hang_cnt = 0;
 
 // ---------- Wi-Fi Connection ----------
 static void wifi_connect(void)
@@ -97,6 +103,7 @@ static void wifi_connect(void)
             if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
                 esp_ip4addr_ntoa(&ip_info.ip, ip_str, sizeof(ip_str));
                 ESP_LOGI(TAG, "Connected! IP: %s, RSSI: %d dBm", ip_str, ap_info.rssi);
+                rssi_value = ap_info.rssi;
             } else {
                 esp_ip4addr_ntoa(&ip_info.ip, ip_str, sizeof(ip_str));
                 ESP_LOGI(TAG, "Connected! IP: %s, RSSI: unknown", ip_str);
@@ -140,6 +147,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
              "},"
              "\"cmps\": {"
                 "\"counter\": {"
+                    "\"name\": \"Pulses\","
                     "\"p\": \"sensor\","
                     "\"state_topic\": \"%s\","
                     "\"state_class\": \"total_increasing\","
@@ -154,6 +162,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                     "\"unique_id\": \"%s\""
                 "},"
                 "\"battery_voltage\": {"
+                    "\"name\": \"Battery Voltage\","
                     "\"p\": \"sensor\","
                     "\"state_topic\": \"%s\","
                     "\"unit_of_measurement\": \"V\","
@@ -168,6 +177,15 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                     "\"device_class\": \"signal_strength\","
                     "\"entity_category\": \"diagnostic\","
                     "\"unique_id\": \"%s\""
+                "},"
+                "\"hang_cnt\": {"
+                    "\"name\": \"ULP Hanged\","
+                    "\"p\": \"sensor\","
+                    "\"state_topic\": \"%s\","
+                    "\"unit_of_measurement\": \"times\","
+                    "\"state_class\": \"total\","
+                    "\"entity_category\": \"diagnostic\","
+                    "\"unique_id\": \"%s\""
                 "}"
              "}"
              "}",
@@ -180,7 +198,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
              BATTERY_VOLTAGE_STATE_TOPIC,
              BATTERY_VOLTAGE_SENSOR_ID,
              RSSI_STATE_TOPIC,
-             RSSI_SENSOR_ID
+             RSSI_SENSOR_ID,
+             HANG_CNT_STATE_TOPIC,
+             HANG_CNT_SENSOR_ID
             );  
 
             // Publish discovery message (retain it so HA keeps it after restart)
@@ -208,6 +228,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             rssi_msg_id = esp_mqtt_client_publish(client, RSSI_STATE_TOPIC, payload, 0, 1, 1);
             ESP_LOGI(TAG, "Published RSSI value: %d", rssi_value);
 
+            snprintf(payload, sizeof(payload), "%u", hang_cnt);
+            hang_cnt_msg_id = esp_mqtt_client_publish(client, HANG_CNT_STATE_TOPIC, payload, 0, 1, 1);
+            ESP_LOGI(TAG, "Published ULP hang count value: %u", hang_cnt);
+
             break;
         }
         case MQTT_EVENT_PUBLISHED: {
@@ -226,6 +250,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             } else if (event->msg_id == rssi_msg_id) {
                 ESP_LOGI(TAG, "MQTT messages successfully published RSSI message (msg_id=%d)", event->msg_id);
                 xEventGroupSetBits(mqtt_event_group, MQTT_PUBLISHED_RSSI_MSG);
+            } else if (event->msg_id == hang_cnt_msg_id) {
+                ESP_LOGI(TAG, "MQTT messages successfully published hang count message (msg_id=%d)", event->msg_id);
+                xEventGroupSetBits(mqtt_event_group, MQTT_PUBLISHED_HANG_CNT_MSG);
             }
             break;
         }
@@ -298,6 +325,17 @@ void app_main(void)
             ESP_LOGI(TAG, "Woke up from ULP-RISC-V.");
         }
 
+        if (ulp_heartbeat != last_ulp_heartbeat) {
+            ESP_LOGI(TAG, "ULP ok, heartbeat changed: %u -> %u", last_ulp_heartbeat, ulp_heartbeat);
+            last_ulp_heartbeat = ulp_heartbeat;
+        } else {
+            hang_cnt++;
+            ESP_LOGW(TAG, "ULP hanged, heartbeat: %u", last_ulp_heartbeat);
+            // Re-initialize ULP program
+            init_ulp_program(ulp_pulse_count);
+            ESP_LOGW(TAG, "ULP program re-initialized.");   
+        }
+
         // Store pulse count to NVS
         nvs_handle_t nvs_handle;
         esp_err_t nvs_err = nvs_open("storage", NVS_READWRITE, &nvs_handle);
@@ -348,13 +386,14 @@ void app_main(void)
         MQTT_PUBLISHED_ST_MSG |
         MQTT_PUBLISHED_BATTERY_MSG |
         MQTT_PUBLISHED_BATTERY_VOLTAGE_MSG |
-        MQTT_PUBLISHED_RSSI_MSG,
+        MQTT_PUBLISHED_RSSI_MSG |
+        MQTT_PUBLISHED_HANG_CNT_MSG,
         pdTRUE,    // clear bits after waiting
         pdTRUE,    // wait for all bits
         pdMS_TO_TICKS(5000)  // timeout
     );
 
-    if (bits & (MQTT_PUBLISHED_DSC_MSG | MQTT_PUBLISHED_ST_MSG | MQTT_PUBLISHED_BATTERY_MSG | MQTT_PUBLISHED_BATTERY_VOLTAGE_MSG | MQTT_PUBLISHED_RSSI_MSG)) {
+    if (bits & (MQTT_PUBLISHED_DSC_MSG | MQTT_PUBLISHED_ST_MSG | MQTT_PUBLISHED_BATTERY_MSG | MQTT_PUBLISHED_BATTERY_VOLTAGE_MSG | MQTT_PUBLISHED_RSSI_MSG | MQTT_PUBLISHED_HANG_CNT_MSG)) {
         ESP_LOGI(TAG, "All MQTT messages published successfully.");
     } else {
         ESP_LOGW(TAG, "Timeout waiting for MQTT publish confirmation.");

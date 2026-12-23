@@ -9,6 +9,7 @@
 #include "ulp_riscv.h"
 #include "ulp_riscv_gpio.h"
 #include "ulp_riscv_utils.h"
+#include "soc/rtc_cntl_reg.h"
 #include "sdkconfig.h"
 
 #if CONFIG_ULP_DEBUG_ENABLED
@@ -29,6 +30,7 @@
 //--------------------------------------------------
 volatile uint32_t pulse_count = 0;
 volatile uint32_t last_gpio_level = true;  // assume idle high
+volatile uint32_t heartbeat = 0;
 
 //--------------------------------------------------
 // Debug/LED support (optional)
@@ -70,6 +72,7 @@ static void ulp_debug_print_pulse(uint32_t count)
 //--------------------------------------------------
 int main(void)
 {
+    heartbeat = (heartbeat + 1) & 0xFFFFFFFF;
     ulp_debug_init();
 
     // Configure pulse input

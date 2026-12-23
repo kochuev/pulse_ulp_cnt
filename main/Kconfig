@@ -1,38 +1,46 @@
 menu "Project Configuration"
 
 config PROJECT_DEEP_SLEEP_INTERVAL_SEC
-    int "Deep sleep timer interval (seconds)"
-    default 30
-    help "Interval in seconds for esp_sleep_enable_timer_wakeup."
+	int "Deep sleep timer interval (seconds)"
+	default 30
+	help
+		Interval in seconds for esp_sleep_enable_timer_wakeup.
 
 config ULP_WAKEUP_PULSE_COUNT
-    int "Number of pulses to wake up main CPU"
-    default 10
-    help "Wake up main CPU after this many pulses detected by ULP."
+	int "Number of pulses to wake up main CPU"
+	default 10
+	help
+		Wake up main CPU after this many pulses detected by ULP.
 
 config ULP_DEBUG_ENABLED
-    bool "Enable ULP debug (LED & UART)"
-    default n
-    help "Enable LED blinking and UART debug output in ULP code"
+	bool "Enable ULP debug (LED & UART)"
+	default n
+	help
+		Enable LED blinking and UART debug output in ULP code.
 
 config PROJECT_WIFI_SSID
-    string "WiFi SSID"
-    help "SSID for WiFi connection"
+	string "WiFi SSID"
+	help
+		SSID for WiFi connection.
 
 config PROJECT_WIFI_PASS
-    string "WiFi Password"
-    help "Password for WiFi connection"
+	string "WiFi Password"
+	help
+		Password for WiFi connection.
 
 config PROJECT_MQTT_URI
-    string "MQTT URI"
-    help "MQTT broker URI"
+	string "MQTT URI"
+	help
+		MQTT broker URI.
 
 config PROJECT_MQTT_USER_NAME
-    string "MQTT Username"
-    help "MQTT broker username"
+	string "MQTT Username"
+	help
+		MQTT broker username.
 
 config PROJECT_MQTT_PASSWORD
-    string "MQTT Password"
-    help "MQTT broker password"
+	string "MQTT Password"
+	help
+		MQTT broker password.
 
 endmenu
