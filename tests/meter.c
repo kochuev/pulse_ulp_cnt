@@ -34,13 +34,14 @@ enum { ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT };
 enum { ESP_RST_POWERON, ESP_RST_SW, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT, ESP_RST_PANIC,
        ESP_RST_TASK_WDT, ESP_RST_INT_WDT, ESP_RST_WDT };
 enum { BOOT, ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_ULP, ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG,
-       ESP_SLEEP_WAKEUP_EXT1, REBOOT, TIMER_AND_TRAP, BUTTON_AND_TRAP };
+       ESP_SLEEP_WAKEUP_EXT1, REBOOT, TIMER_AND_TRAP, BUTTON_AND_TRAP, WATCHDOG };
 enum { ESP_EXT1_WAKEUP_ANY_LOW, ESP_EXT1_WAKEUP_ANY_HIGH };
 static bool pressed;
 static int button_mode, reports;
 static uint64_t timer_us;
 static int cause, reset, loads, writes, read_error, commit_error;
 static bool stopped, reset_done, broken, has_reading;
+static bool watchdog_armed, interrupt_report, fail_final_read, brief_progress;
 static uint64_t stored;
 static jmp_buf exit_point;
 static report_t last;
@@ -53,10 +54,14 @@ static int load(void)
     heartbeat = consecutive = 0;
     raw_level = stable_level = LEVEL_UNKNOWN;
     counts[0] = counts[1] = counts[2] = 0;
+    memset((void *)checks, 0, sizeof(checks));
+    state_fault = 0;
     return ESP_OK;
 }
 
 #define ulp_stable_level stable_level
+#define ulp_checks checks
+#define ulp_state_fault state_fault
 static volatile uint32_t *ulp_counts = counts;
 #define ulp_raw_level raw_level
 static const volatile uint32_t *shared_heartbeat = &heartbeat;
@@ -73,7 +78,7 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define ESP_LOGW(...) ((void)0)
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
 #define esp_rom_delay_us(x) ((void)0)
-#define vTaskDelay(x) samples(pin, broken ? 0 : 6)
+#define vTaskDelay(x) samples(pin, broken || (brief_progress && heartbeat) ? 0 : 3)
 #define esp_sleep_get_wakeup_causes() current_causes()
 #define esp_reset_reason() current_reset()
 #define esp_sleep_pd_config(a,b) ESP_OK
@@ -89,7 +94,15 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 static time_t clock_s = 100;
 #define time(out) clock_s
 #define esp_timer_get_time() 1750000
-#define esp_deep_sleep_start() longjmp(exit_point, 1)
+#define RESET_REASON_CORE_RTC_WDT 9
+#define esp_rom_get_reset_reason(cpu) (cause == WATCHDOG ? RESET_REASON_CORE_RTC_WDT : 0)
+#define rtc_wdt_protect_off() ((void)0)
+#define rtc_wdt_protect_on() ((void)0)
+#define rtc_wdt_disable() (watchdog_armed = false)
+#define rtc_wdt_set_stage(stage,action) ESP_OK
+#define rtc_wdt_set_time(stage,ms) (assert((ms) == 30000), ESP_OK)
+#define rtc_wdt_enable() (watchdog_armed = true)
+#define esp_deep_sleep_start() (assert(!watchdog_armed), longjmp(exit_point, 1))
 #define esp_restart() longjmp(exit_point, 2)
 #define nvs_flash_init() ESP_OK
 #define nvs_open(a,b,out) (*(out) = 1, ESP_OK)
@@ -110,10 +123,22 @@ static uint32_t current_causes(void)
 }
 static int current_reset(void) { return reset; }
 static report_result_t network;
+void init_restart_guard(void) {}
+void yield_to_restart(void) {}
 report_result_t publish_report(const report_t *report)
 {
+    assert(watchdog_armed);
     reports++;
     last = *report;
+    if (fail_final_read) {
+        read_error = ESP_ERR_INVALID_STATE;
+    }
+    if (interrupt_report) {
+        interrupt_report = false;
+        samples(false, 5);
+        samples(true, 5);
+        longjmp(exit_point, 3);
+    }
     return network;
 }
 #include "../main/pulse_cnt_main.c"
@@ -121,7 +146,13 @@ report_result_t publish_report(const report_t *report)
 static int wake(int reason)
 {
     cause = reason;
-    reset = reason == BOOT ? ESP_RST_POWERON : reason == REBOOT ? ESP_RST_SW : ESP_RST_DEEPSLEEP;
+    reset = reason == BOOT ? ESP_RST_POWERON : reason == REBOOT ? ESP_RST_SW :
+            reason == WATCHDOG ? ESP_RST_WDT : ESP_RST_DEEPSLEEP;
+    if (reset != ESP_RST_DEEPSLEEP) {
+        initialized = false;
+        saved = (reading_t){0};
+        last_heartbeat = retry_after = 0;
+    }
     int result = setjmp(exit_point);
     if (!result) {
         app_main();
@@ -200,7 +231,63 @@ int main(int argc, char **argv)
         return 0;
     }
     samples(true, 5);
-    if (!strcmp(scenario, "uptime")) {
+    if (!strcmp(scenario, "software_reset") || !strcmp(scenario, "watchdog")) {
+        interrupt_report = true;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 3);
+        assert((uint32_t)stored == 101167 && counts[stable_level] == 101168);
+        if (!strcmp(scenario, "watchdog")) {
+            assert(wake(WATCHDOG) == 1 && reports == 2 && timer_us == 60000000);
+            assert((uint32_t)stored == 101168);
+            clock_s += 60;
+            samples(true, 4);
+            assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.diagnostics.awake_watchdogs == 1);
+        } else {
+            assert(wake(REBOOT) == 1 && last.diagnostics.awake_watchdogs == 0);
+        }
+        assert(last.count == 101168 && last.checkpointed);
+    } else if (!strcmp(scenario, "corrupt_raw")) {
+        samples(false, 5);
+        samples(true, 5);
+        raw_level = UINT32_MAX;
+        samples(true, 1);
+        assert(state_fault && wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+        assert(last.count == 101168 && last.diagnostics.invalid_states == 1);
+        assert(last.checkpointed && (uint32_t)stored == 101168);
+    } else if (!strcmp(scenario, "corrupt_saved")) {
+        saved.count = 999999;
+        samples(false, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+        assert(last.count == 101168 && last.diagnostics.invalid_states == 1);
+        assert(last.checkpointed && (uint32_t)stored == 101168);
+    } else if (!strcmp(scenario, "regression")) {
+        counts[stable_level] = 1;
+        checks[stable_level] = count_check(1, stable_level);
+        samples(true, 4);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+        assert(last.diagnostics.regressions == 1 && !strcmp(last.last_recovery, "COUNTER_REGRESSION"));
+        assert(last.count == 101167 && last.checkpointed && loads == 2);
+        samples(false, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == 101168);
+    } else if (!strcmp(scenario, "invalid") || !strcmp(scenario, "corrupt_count")) {
+        if (!strcmp(scenario, "invalid")) {
+            stable_level = UINT32_MAX;
+        } else {
+            counts[stable_level] = 999999;
+        }
+        samples(true, 6);
+        assert(state_fault && wakes == 1);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+        assert(last.count == 101167 && last.diagnostics.invalid_states == 1 && !state_fault);
+        assert(!strcmp(last.recovery, "RECOVERED") && !strcmp(last.last_recovery, "INVALID_STATE"));
+    } else if (!strcmp(scenario, "brief_progress") || !strcmp(scenario, "restart_checkpoint")) {
+        brief_progress = true;
+        fail_final_read = !strcmp(scenario, "restart_checkpoint");
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == (fail_final_read ? 1 : 2));
+        assert(loads == 4 && stopped && !strcmp(last.recovery, "FAILED"));
+        if (fail_final_read) {
+            assert(diagnostics.nvs_errors == 1 && restart_guard == 0);
+        }
+    } else if (!strcmp(scenario, "uptime")) {
         assert(!last.uptime_s && !last.ulp_uptime_s && !last.wakeups && !last.total_active_s);
         clock_s += 900;
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);

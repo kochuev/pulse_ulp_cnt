@@ -60,20 +60,34 @@ with `idf.py -B build/idf61 -p PORT app-flash`. Do not erase NVS.
 The count and last stable level are stored together in NVS (`storage/reading`).
 The original `storage/pulse_count` is imported if no new reading exists. The
 legacy key is not updated; older firmware would restore a stale value after a
-downgrade. Power loss can still lose pulses since the last checkpoint.
+downgrade. After a software or awake-watchdog reset the CPU checks the retained
+ULP slot against NVS before reloading the ULP. A valid, non-regressing reading
+preserves pulses captured during reporting. Power loss or loss of RTC memory
+can still lose pulses since the last checkpoint.
 
 Only a missing reading and missing legacy key start the count at zero. An
 unreadable initial checkpoint prevents startup until a later timer retry. A
 failed checkpoint during operation leaves counting active but suppresses the
 new MQTT pulse total. Unchanged readings do not require a flash write.
 
-On a ULP trap wake or a heartbeat unchanged across sleep, the CPU stops the
-timer, resets the ULP and reloads it with the live count and confirmed level.
+The ULP checks its GPIO state before indexing a count slot. Each slot has an
+integrity word written before publishing the new stable level. An invalid slot
+latches a fault and signals the CPU once. The CPU also checks for count
+regression, a stalled heartbeat and ULP traps. It stops and resets the ULP,
+retaining the latest validated reading rather than trusting a corrupt slot.
 Partial debounce samples are discarded. Each of up to three attempts requires
-at least two completed samples in 150 ms. After failure the CPU attempts to
-report the fault and may restart once if the checkpoint succeeded. A persistent
+two samples in the first 80 ms, further heartbeat progress in the next 80 ms
+and a valid reading. After failure the CPU attempts to report the fault and
+may restart once if the final checkpoint succeeds. A persistent
 failure or three consecutive trap wakes suspend counting until the timer retries.
 Pulses during downtime cannot be reconstructed.
+
+The application arms the RTC hardware watchdog for 30 seconds at startup and
+disables it just before deep sleep. If the CPU gets stuck (including in MQTT
+shutdown), the watchdog resets the digital core without resetting the RTC.
+The next boot restores counting and defers automatic radio use for 60 seconds
+to avoid a tight reset loop. The limit is measured from application startup,
+not from power-on, and depends on the RTC clock.
 
 ## Reporting and diagnostics
 
@@ -84,9 +98,11 @@ three connection attempts share a 10-second Wi-Fi budget. If available, the cach
 and BSSID get the first attempt (up to 3 seconds). Normal scans wait up to
 7 seconds each within the remaining budget. An early disconnect allows a retry
 without reconfiguring the station unless switching away from the cached AP.
-A station stop or system restart interrupts reporting rather than triggering
-another connection attempt. To attach the native USB monitor without requesting
-a reset on startup, use `idf.py -B build/idf61 -p PORT monitor --no-reset`.
+An unexpected station stop fails the report. A restart guard covers application
+startup through sleep entry. On a system restart the reporting task yields to
+ESP-IDF instead of scheduling a retry or entering deep sleep. The shutdown
+callback does not write flash. `idf.py -B build/idf61 -p PORT monitor --no-reset` skips the
+monitor's explicit reset, but opening native USB CDC can still change RTS/DTR.
 Serial logs distinguish Wi-Fi disconnects and timeouts from MQTT broker refusals,
 transport errors and missing acknowledgments.
 
@@ -114,7 +130,19 @@ failed recovery count, recovery result, wakeup cause, reset reason, last sampled
 GPIO level, Wi-Fi connection time, previous awake duration and NVS error count.
 Hang count tracks silent stalls separately from traps. Diagnostic counters
 survive deep sleep but are not lifetime totals. GPIO is a snapshot, not an
-edge history.
+edge history. The following fault diagnostics survive deep sleep, software
+restarts and awake-watchdog resets when RTC state is retained:
+
+| Sensor | JSON key | Meaning |
+| --- | --- | --- |
+| ULP Counter Regression Count | `regressions` | Readings below a validated count |
+| ULP Invalid State Count | `invalid_states` | Invalid GPIO or count integrity checks |
+| Last Recovery Reason | `last_recovery` | `NONE`, `TRAP`, `HEARTBEAT`, `COUNTER_REGRESSION` or `INVALID_STATE` |
+| Awake Watchdog Count | `awake_watchdogs` | Digital-core resets attributed to the application RTC watchdog |
+
+Firmware Version (`firmware`) comes from the ESP-IDF application descriptor.
+Last Recovery Reason remains visible on later reports even when the current
+ULP Recovery result is `NOT_NEEDED`.
 
 The same report includes these Home Assistant diagnostics, reset on a full boot:
 
@@ -148,6 +176,9 @@ Before deployment, use a spare board and a controlled switch or pulse source:
    verify the corresponding diagnostics and resumed counting.
 3. Disconnect the AP and broker separately. Verify bounded awake time, recovery
    on reconnection, and that the retained total matches the saved reading.
+   On a spare board, block reporting for over 30 seconds and verify one
+   watchdog reset, a radio cooldown and a subsequent report. Inject a pulse
+   during reporting, trigger a software restart and check the retained total.
 4. Measure supply current with USB disconnected for open and closed contacts,
    including complete reporting cycles and failed connections. Compare charge
    per cycle rather than extrapolating battery life from sleep current alone.

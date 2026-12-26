@@ -30,6 +30,8 @@
 //--------------------------------------------------
 // Publish the count first, then switch slots so a trap cannot split an edge.
 volatile uint32_t counts[3];
+volatile uint32_t checks[3];
+volatile uint32_t state_fault;
 volatile uint32_t stable_level = LEVEL_UNKNOWN;
 volatile uint32_t raw_level = LEVEL_UNKNOWN;
 volatile uint32_t heartbeat = 0;
@@ -75,6 +77,16 @@ static void ulp_debug_print_pulse(uint32_t count)
 //--------------------------------------------------
 int main(void)
 {
+    if (state_fault) {
+        return 0;
+    }
+    uint32_t previous = stable_level;
+    if (previous > LEVEL_UNKNOWN || raw_level > LEVEL_UNKNOWN ||
+        checks[previous] != count_check(counts[previous], previous)) {
+        state_fault = 1;
+        ulp_riscv_wakeup_main_processor();
+        return 0;
+    }
     ulp_debug_init();
 
     // Configure pulse input
@@ -92,11 +104,16 @@ int main(void)
         consecutive = 0;
     }
     bool wake = false;
-    if (level != stable_level && ++consecutive >= STABLE_SAMPLES) {
-        uint32_t previous = stable_level;
+    if (level != previous && ++consecutive >= STABLE_SAMPLES) {
         bool falling = previous == 1 && level == 0;
         uint32_t count = counts[previous] + falling;
+        if (falling && !count) {
+            state_fault = 1;
+            ulp_riscv_wakeup_main_processor();
+            return 0;
+        }
         counts[level] = count;
+        checks[level] = count_check(count, level);
         stable_level = level;
         if (falling) {
             ulp_debug_led_on();

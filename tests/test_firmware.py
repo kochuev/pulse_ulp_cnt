@@ -1,4 +1,5 @@
-"""Run the production ULP and wakeup code against simulated ESP-IDF peripherals."""
+"""Run the production ULP, wakeup and reporting code against simulated ESP-IDF peripherals."""
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,7 +17,8 @@ class FirmwareTests(unittest.TestCase):
         include = Path(tmp.name)
         # Each simulator supplies the SDK interfaces used by the production code.
         for name in (
-            "esp_err.h esp_check.h esp_event.h esp_wifi.h freertos/event_groups.h mqtt_client.h "
+            "esp_app_desc.h esp_err.h esp_check.h esp_event.h esp_wifi.h freertos/event_groups.h mqtt_client.h "
+            "rtc_wdt.h soc/reset_reasons.h "
             "driver/rtc_io.h esp_attr.h esp_log.h esp_rom_sys.h esp_sleep.h esp_system.h esp_timer.h "
             "freertos/FreeRTOS.h freertos/task.h nvs_flash.h ulp_riscv.h ulp_main.h "
             "ulp_riscv_gpio.h ulp_riscv_utils.h soc/rtc_cntl_reg.h sdkconfig.h"
@@ -33,14 +35,26 @@ class FirmwareTests(unittest.TestCase):
 
     def test_meter(self):
         for scenario in ("bounce", "threshold", "trap", "stall", "retries", "storage", "commit",
-                         "uptime", "button", "backoff"):
+                         "uptime", "button", "backoff", "regression", "invalid", "corrupt_count",
+                         "brief_progress", "software_reset", "watchdog", "restart_checkpoint",
+                         "corrupt_saved", "corrupt_raw"):
             with self.subTest(scenario=scenario):
                 subprocess.run([self.bin_dir / "meter", scenario], check=True, timeout=5)
 
     def test_wifi(self):
-        for scenario in ("retry", "cached", "timeout", "stop", "restart", "mqtt_stop"):
+        for scenario in ("retry", "cached", "timeout", "stop", "restart", "mqtt_stop",
+                         "restart_mqtt", "restart_cleanup", "restart_startup", "restart_after", "hook_failure"):
             with self.subTest(scenario=scenario):
                 subprocess.run([self.bin_dir / "wifi", scenario], check=True, timeout=5)
+
+    def test_recovery_diagnostics(self):
+        output = subprocess.check_output([self.bin_dir / "wifi", "diagnostics"], text=True, timeout=5)
+        discovery, state = map(json.loads, output.splitlines())
+        for key, value in {"regressions": 1, "invalid_states": 2, "awake_watchdogs": 3,
+                           "last_recovery": "COUNTER_REGRESSION", "firmware": "test-version"}.items():
+            sensor = discovery["cmps"][key]
+            self.assertEqual(sensor["value_template"], "{{ value_json." + key + " }}")
+            self.assertEqual(state[key], value)
 
 
 if __name__ == "__main__":

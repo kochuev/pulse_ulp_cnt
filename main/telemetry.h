@@ -9,6 +9,9 @@ typedef struct {
     uint32_t failures;
     uint32_t nvs_errors;
     uint32_t active_ms;
+    uint32_t regressions;
+    uint32_t invalid_states;
+    uint32_t awake_watchdogs;
 } diagnostics_t;
 
 typedef struct {
@@ -26,6 +29,7 @@ typedef struct {
     const char *wake;
     const char *reset;
     const char *recovery;
+    const char *last_recovery;
     bool checkpointed;
     bool manual;
 } report_t;
@@ -33,3 +37,5 @@ typedef struct {
 typedef enum { REPORT_OK, REPORT_WIFI_FAILED, REPORT_MQTT_FAILED } report_result_t;
 
 report_result_t publish_report(const report_t *report);
+void init_restart_guard(void);
+void yield_to_restart(void);
