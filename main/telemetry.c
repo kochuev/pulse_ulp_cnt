@@ -23,6 +23,8 @@
     "\"entity_category\":\"diagnostic\",\"state_topic\":\"" TOPIC("diagnostics") "\"," \
     "\"value_template\":\"{{ value_json." id " }}\"" unit "}"
 #define MILLIS ",\"unit_of_measurement\":\"ms\""
+#define INCREASING ",\"state_class\":\"total_increasing\""
+#define DURATION INCREASING ",\"device_class\":\"duration\",\"unit_of_measurement\":\"s\""
 
 static const char discovery[] =
     "{\"dev\":{\"ids\":[\"" DEVICE "\"],\"name\":\"Gas Meter\",\"mdl\":\"MDL1\",\"mf\":\"Yevhen Kochuiev\"},"
@@ -43,6 +45,10 @@ static const char discovery[] =
     DIAGNOSTIC("gpio", "GPIO Level", "")
     DIAGNOSTIC("wifi_ms", "Wi-Fi Connection Time", MILLIS)
     DIAGNOSTIC("active_ms", "Previous Active Time", MILLIS)
+    DIAGNOSTIC("uptime_s", "Device Uptime", DURATION)
+    DIAGNOSTIC("ulp_uptime_s", "ULP Uptime", DURATION)
+    DIAGNOSTIC("wakeups", "Wakeup Count", INCREASING)
+    DIAGNOSTIC("total_active_s", "Total Active Time", DURATION)
     DIAGNOSTIC("nvs_errors", "NVS Error Count", "")
     "}}";
 
@@ -132,7 +138,7 @@ static bool queue_message(esp_mqtt_client_handle_t client, const char *topic, co
 
 static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report)
 {
-    char payload[384];
+    char payload[512];
     const diagnostics_t *d = &report->diagnostics;
     if (send_discovery && !queue_message(client, CONFIG_TOPIC, discovery)) {
         return false;
@@ -162,8 +168,11 @@ static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report
     int len = snprintf(payload, sizeof(payload),
         "{\"heartbeat\":%" PRIu32 ",\"traps\":%" PRIu32 ",\"failures\":%" PRIu32
         ",\"nvs_errors\":%" PRIu32 ",\"wifi_ms\":%" PRIu32 ",\"active_ms\":%" PRIu32
+        ",\"uptime_s\":%" PRIu32 ",\"ulp_uptime_s\":%" PRIu32
+        ",\"wakeups\":%" PRIu32 ",\"total_active_s\":%" PRIu32
         ",\"gpio\":\"%s\",\"wake\":\"%s\",\"reset\":\"%s\",\"recovery\":\"%s\"}",
         report->heartbeat, d->traps, d->failures, d->nvs_errors, wifi_ms, d->active_ms,
+        report->uptime_s, report->ulp_uptime_s, report->wakeups, report->total_active_s,
         report->gpio == 0 ? "LOW" : report->gpio == 1 ? "HIGH" : "UNKNOWN",
         report->wake, report->reset, report->recovery);
     return len > 0 && (size_t)len < sizeof(payload) && queue_message(client, TOPIC("diagnostics"), payload);
@@ -241,10 +250,10 @@ static esp_err_t start_wifi(void)
 void publish_report(const report_t *report)
 {
     time_t now = time(NULL);
-    if (now < retry_after) {
+    if (!report->manual && now < retry_after) {
         return;
     }
-    send_discovery = now >= next_discovery;
+    send_discovery = report->manual || now >= next_discovery;
     battery_valid = read_battery_voltage(&voltage) == ESP_OK;
     int64_t start = esp_timer_get_time();
     events = xEventGroupCreate();

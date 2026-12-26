@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <setjmp.h>
 #include <string.h>
+#include <time.h>
 #include "../main/telemetry.h"
 
 static bool pin, pullup;
@@ -32,7 +33,12 @@ typedef int esp_err_t, nvs_handle_t, esp_reset_reason_t;
 enum { ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT };
 enum { ESP_RST_POWERON, ESP_RST_SW, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT, ESP_RST_PANIC,
        ESP_RST_TASK_WDT, ESP_RST_INT_WDT, ESP_RST_WDT };
-enum { BOOT, ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_ULP, ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG, REBOOT, TIMER_AND_TRAP };
+enum { BOOT, ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_ULP, ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG,
+       ESP_SLEEP_WAKEUP_EXT1, REBOOT, TIMER_AND_TRAP, BUTTON_AND_TRAP };
+enum { ESP_EXT1_WAKEUP_ANY_LOW, ESP_EXT1_WAKEUP_ANY_HIGH };
+static bool pressed;
+static int button_mode, reports;
+static uint64_t timer_us;
 static int cause, reset, loads, writes, read_error, commit_error;
 static bool stopped, reset_done, broken, has_reading;
 static uint64_t stored;
@@ -71,9 +77,18 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define esp_sleep_get_wakeup_causes() current_causes()
 #define esp_reset_reason() current_reset()
 #define esp_sleep_pd_config(a,b) ESP_OK
-#define esp_sleep_enable_timer_wakeup(t) ESP_OK
+#define esp_sleep_enable_timer_wakeup(t) (timer_us = (t), ESP_OK)
+#define GPIO_NUM_0 0
+#define rtc_gpio_init(pin) ESP_OK
+#define rtc_gpio_set_direction(pin,mode) ESP_OK
+#define rtc_gpio_pulldown_dis(pin) ESP_OK
+#define rtc_gpio_pullup_en(pin) ESP_OK
+#define rtc_gpio_get_level(pin) (!pressed)
+#define esp_sleep_enable_ext1_wakeup_io(mask,mode) (assert((mask) == 1), button_mode = (mode), ESP_OK)
 #define esp_sleep_enable_ulp_wakeup() (assert(!stopped), ESP_OK)
-#define esp_timer_get_time() 1000
+static time_t clock_s = 100;
+#define time(out) clock_s
+#define esp_timer_get_time() 1750000
 #define esp_deep_sleep_start() longjmp(exit_point, 1)
 #define esp_restart() longjmp(exit_point, 2)
 #define nvs_flash_init() ESP_OK
@@ -85,13 +100,16 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define nvs_commit(n) commit_error
 static uint32_t current_causes(void)
 {
+    if (cause == BUTTON_AND_TRAP) {
+        return (1U << ESP_SLEEP_WAKEUP_EXT1) | (1U << ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG);
+    }
     if (cause == TIMER_AND_TRAP) {
         return (1U << ESP_SLEEP_WAKEUP_TIMER) | (1U << ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG);
     }
     return 1U << cause;
 }
 static int current_reset(void) { return reset; }
-void publish_report(const report_t *report) { last = *report; }
+void publish_report(const report_t *report) { reports++; last = *report; }
 #include "../main/pulse_cnt_main.c"
 
 static int wake(int reason)
@@ -116,12 +134,49 @@ int main(int argc, char **argv)
         read_error = 0;
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
         assert(last.count == 101167);
+        assert(last.total_active_s == 1 && last.wakeups == 1);
         return 0;
     }
     assert(wake(BOOT) == 1);
     assert(last.count == 101167 && last.checkpointed && stable_level == 0);
+    if (!strcmp(scenario, "button")) {
+        assert(button_mode == ESP_EXT1_WAKEUP_ANY_LOW);
+        pressed = true;
+        assert(wake(ESP_SLEEP_WAKEUP_EXT1) == 1);
+        assert(last.manual && !strcmp(last.wake, "BUTTON") && reports == 2);
+        assert(loads == 1 && !last.diagnostics.hangs && button_mode == ESP_EXT1_WAKEUP_ANY_HIGH);
+        samples(true, 5);
+        samples(false, 5);
+        clock_s += 15;
+        pressed = false;
+        assert(wake(ESP_SLEEP_WAKEUP_EXT1) == 1);
+        assert(reports == 2 && timer_us == 885000000 && button_mode == ESP_EXT1_WAKEUP_ANY_LOW);
+        assert(wake(ESP_SLEEP_WAKEUP_EXT1) == 1);
+        assert(last.manual && last.count == 101168 && last.ulp_uptime_s == 15 && loads == 1);
+        assert(wake(BUTTON_AND_TRAP) == 1);
+        assert(last.manual && !strcmp(last.wake, "TRAP") && loads == 2);
+        return 0;
+    }
     samples(true, 5);
-    if (!strcmp(scenario, "bounce")) {
+    if (!strcmp(scenario, "uptime")) {
+        assert(!last.uptime_s && !last.ulp_uptime_s && !last.wakeups && !last.total_active_s);
+        clock_s += 900;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+        assert(last.uptime_s == 900 && last.ulp_uptime_s == 900);
+        assert(last.wakeups == 1 && last.total_active_s == 1);
+        clock_s += 35;
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
+        assert(last.uptime_s == 935 && !last.ulp_uptime_s);
+        assert(last.wakeups == 2 && last.total_active_s == 3);
+        samples(true, 5);
+        clock_s += 20;
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+        assert(last.uptime_s == 955 && last.ulp_uptime_s == 20);
+        assert(last.wakeups == 3 && last.total_active_s == 5);
+        initialized = false;
+        assert(wake(REBOOT) == 1);
+        assert(!last.uptime_s && !last.ulp_uptime_s && !last.wakeups && !last.total_active_s);
+    } else if (!strcmp(scenario, "bounce")) {
         samples(false, 2);
         samples(true, 1);
         samples(false, 1);
