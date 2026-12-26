@@ -7,7 +7,10 @@
 This project demonstrates ultra-low-power pulse counting using the ULP FSM coprocessor on ESP32-family chips. It counts pulses on a GPIO while the main CPU is running or in deep sleep, and saves results to NVS.
 
 ## Features
-- ULP FSM pulse counting with debouncing
+- ULP RISC-V pulse counting on GPIO21. A falling edge counts immediately.
+  After either edge, the ULP ignores changes for about two seconds (80 sampling
+  intervals of 20 ms sleep plus 5 ms input settling). It sleeps between samples
+  and checks the wakeup threshold at the end of the falling-edge debounce window.
 - Deep sleep and wakeup on pulse threshold
 - NVS storage of pulse count
 - Battery voltage monitoring
@@ -16,8 +19,7 @@ This project demonstrates ultra-low-power pulse counting using the ULP FSM copro
 
 ## Hardware Requirements
 - ESP32, ESP32-S2, or ESP32-S3 development board
-- Input signal connected to GPIO0 (default; configurable)
-- Button or pulse generator for GPIO0
+- Active-low input from a switch or pulse generator on GPIO21
 
 ## Source Overview
 - `main/pulse_cnt_main.c`: Main application logic
@@ -63,7 +65,7 @@ You can also edit `sdkconfig.defaults` for default values.
 	```
 	idf.py -p <PORT> monitor
 	```
-3. Press the button on GPIO0 to generate pulses
+3. Pull GPIO21 low and release it, allowing over two seconds at each level.
 4. Observe pulse counting, deep sleep, and wakeup events in the serial output
 
 ## Example Output
