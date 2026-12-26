@@ -42,6 +42,7 @@ static uint64_t timer_us;
 static int cause, reset, loads, writes, read_error, commit_error;
 static bool stopped, reset_done, broken, has_reading;
 static bool watchdog_armed, interrupt_report, fail_final_read, brief_progress;
+static bool stall_until_reload, fault_during_report;
 static uint64_t stored;
 static jmp_buf exit_point;
 static report_t last;
@@ -52,7 +53,9 @@ static int load(void)
     reset_done = false;
     loads++;
     heartbeat = consecutive = 0;
-    raw_level = stable_level = LEVEL_UNKNOWN;
+    stall_until_reload = false;
+    raw_level = LEVEL_UNKNOWN;
+    stable_level = SLOT_UNKNOWN;
     counts[0] = counts[1] = counts[2] = 0;
     memset((void *)checks, 0, sizeof(checks));
     state_fault = 0;
@@ -78,7 +81,7 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define ESP_LOGW(...) ((void)0)
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
 #define esp_rom_delay_us(x) ((void)0)
-#define vTaskDelay(x) samples(pin, broken || (brief_progress && heartbeat) ? 0 : 3)
+#define vTaskDelay(x) samples(pin, broken || stall_until_reload || (brief_progress && heartbeat) ? 0 : 3)
 #define esp_sleep_get_wakeup_causes() current_causes()
 #define esp_reset_reason() current_reset()
 #define esp_sleep_pd_config(a,b) ESP_OK
@@ -130,6 +133,14 @@ report_result_t publish_report(const report_t *report)
     assert(watchdog_armed);
     reports++;
     last = *report;
+    if (fault_during_report) {
+        fault_during_report = false;
+        samples(false, 5);
+        samples(true, 5);
+        raw_level = UINT32_MAX;
+        samples(true, 1);
+        assert(state_fault);
+    }
     if (fail_final_read) {
         read_error = ESP_ERR_INVALID_STATE;
     }
@@ -151,7 +162,7 @@ static int wake(int reason)
     if (reset != ESP_RST_DEEPSLEEP) {
         initialized = false;
         saved = (reading_t){0};
-        last_heartbeat = retry_after = 0;
+        retry_after = 0;
     }
     int result = setjmp(exit_point);
     if (!result) {
@@ -175,7 +186,7 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(wake(BOOT) == 1);
-    assert(last.count == 101167 && last.checkpointed && stable_level == 0);
+    assert(last.count == 101167 && last.checkpointed && decode_slot(stable_level) == 0);
     if (!strcmp(scenario, "backoff")) {
         const unsigned delays[] = {60, 120, 240, 480, 960, 1800, 1800};
         for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
@@ -234,7 +245,7 @@ int main(int argc, char **argv)
     if (!strcmp(scenario, "software_reset") || !strcmp(scenario, "watchdog")) {
         interrupt_report = true;
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 3);
-        assert((uint32_t)stored == 101167 && counts[stable_level] == 101168);
+        assert((uint32_t)stored == 101167 && counts[decode_slot(stable_level)] == 101168);
         if (!strcmp(scenario, "watchdog")) {
             assert(wake(WATCHDOG) == 1 && reports == 2 && timer_us == 60000000);
             assert((uint32_t)stored == 101168);
@@ -245,6 +256,23 @@ int main(int argc, char **argv)
             assert(wake(REBOOT) == 1 && last.diagnostics.awake_watchdogs == 0);
         }
         assert(last.count == 101168 && last.checkpointed);
+    } else if (!strcmp(scenario, "report_fault")) {
+        fault_during_report = true;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+        assert(reports == 2 && loads == 2 && !state_fault && !stopped);
+        assert((uint32_t)stored == 101168 && diagnostics.invalid_states == 1);
+        samples(false, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == 101169);
+        assert(!strcmp(last.last_recovery, "INVALID_STATE"));
+    } else if (!strcmp(scenario, "selector")) {
+        samples(false, 5);
+        samples(true, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == 101168);
+        stable_level ^= 1;
+        samples(false, 5);
+        assert(state_fault && wakes == 1);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101169);
+        assert(last.diagnostics.invalid_states == 1 && !state_fault);
     } else if (!strcmp(scenario, "corrupt_raw")) {
         samples(false, 5);
         samples(true, 5);
@@ -260,8 +288,9 @@ int main(int argc, char **argv)
         assert(last.count == 101168 && last.diagnostics.invalid_states == 1);
         assert(last.checkpointed && (uint32_t)stored == 101168);
     } else if (!strcmp(scenario, "regression")) {
-        counts[stable_level] = 1;
-        checks[stable_level] = count_check(1, stable_level);
+        uint32_t slot = decode_slot(stable_level);
+        counts[slot] = 1;
+        checks[slot] = count_check(1, slot);
         samples(true, 4);
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
         assert(last.diagnostics.regressions == 1 && !strcmp(last.last_recovery, "COUNTER_REGRESSION"));
@@ -272,7 +301,7 @@ int main(int argc, char **argv)
         if (!strcmp(scenario, "invalid")) {
             stable_level = UINT32_MAX;
         } else {
-            counts[stable_level] = 999999;
+            counts[decode_slot(stable_level)] = 999999;
         }
         samples(true, 6);
         assert(state_fault && wakes == 1);
@@ -310,15 +339,15 @@ int main(int argc, char **argv)
         samples(true, 1);
         samples(false, 1);
         samples(true, 5);
-        assert(counts[stable_level] == 101167);
+        assert(counts[decode_slot(stable_level)] == 101167);
         samples(false, 200);
-        assert(counts[stable_level] == 101168);
+        assert(counts[decode_slot(stable_level)] == 101168);
     } else if (!strcmp(scenario, "threshold")) {
         for (int i = 0; i < 10; i++) {
             samples(false, 5);
             samples(true, 93);
         }
-        assert(wakes == 1 && counts[stable_level] == 101177);
+        assert(wakes == 1 && counts[decode_slot(stable_level)] == 101177);
     } else if (!strcmp(scenario, "trap")) {
         samples(false, 4);
         assert(wake(TIMER_AND_TRAP) == 1);
@@ -328,7 +357,7 @@ int main(int argc, char **argv)
         assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
         assert(stopped && last.diagnostics.failures == 1);
     } else if (!strcmp(scenario, "stall")) {
-        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && loads == 1);
+        stall_until_reload = true;
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && loads == 2);
         assert(last.diagnostics.hangs == 1 && last.heartbeat >= 2);
     } else if (!strcmp(scenario, "retries")) {

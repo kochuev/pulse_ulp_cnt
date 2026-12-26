@@ -37,7 +37,6 @@ static RTC_NOINIT_ATTR uint32_t session_magic;
 static RTC_NOINIT_ATTR uint32_t live_marker;
 static RTC_NOINIT_ATTR uint32_t watchdog_marker;
 static RTC_NOINIT_ATTR diagnostics_t diagnostics;
-static RTC_DATA_ATTR uint32_t last_heartbeat;
 static RTC_DATA_ATTR bool initialized;
 static RTC_DATA_ATTR bool suspended;
 static RTC_DATA_ATTR uint32_t consecutive_traps;
@@ -126,13 +125,14 @@ static fault_t snapshot(reading_t *reading)
     const volatile uint32_t *raw = &ulp_raw_level;
     const volatile uint32_t *fault = &ulp_state_fault;
     for (int attempt = 0; attempt < 3; ++attempt) {
-        uint32_t current = *level;
+        uint32_t selector = *level;
+        uint32_t current = decode_slot(selector);
         if (current > LEVEL_UNKNOWN) {
             return INVALID_STATE;
         }
         uint32_t count = counts[current];
         uint32_t check = slot_checks[current];
-        if (*level != current) {
+        if (*level != selector) {
             continue;
         }
         if (current == LEVEL_UNKNOWN || check != count_check(count, current)) {
@@ -146,6 +146,15 @@ static fault_t snapshot(reading_t *reading)
         return *fault || *raw > 1 ? INVALID_STATE : HEALTHY;
     }
     return INVALID_STATE;
+}
+
+static fault_t probe_ulp(reading_t *reading)
+{
+    const volatile uint32_t *heartbeat = &ulp_heartbeat;
+    uint32_t before = *heartbeat;
+    vTaskDelay(pdMS_TO_TICKS(80));
+    fault_t fault = snapshot(reading);
+    return fault == HEALTHY && *heartbeat == before ? STALL : fault;
 }
 
 static void record_fault(fault_t fault)
@@ -181,7 +190,7 @@ static esp_err_t start_ulp(reading_t reading)
     }
     ulp_counts[reading.level] = reading.count;
     ulp_checks[reading.level] = count_check(reading.count, reading.level);
-    ulp_stable_level = reading.level;
+    ulp_stable_level = encode_slot(reading.level);
     err = ulp_set_wakeup_period(0, ULP_SLEEP_US);
     return err == ESP_OK ? ulp_riscv_run() : err;
 }
@@ -209,6 +218,7 @@ static bool recover(bool running)
             fault_t fault = snapshot(&saved);
             if (first >= 2 && *heartbeat > first && fault == HEALTHY) {
                 live_marker = SESSION_MAGIC;
+                ulp_start_time = time(NULL);
                 ESP_LOGI(TAG, "ULP running on attempt %d", attempt);
                 return true;
             }
@@ -347,10 +357,8 @@ void app_main(void)
         timer = true;
     }
     ESP_ERROR_CHECK(esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_AUTO));
-    if (ext1 && waiting_for_release && !trap && !timer && !pulse) {
-        if (initialized && !suspended) {
-            ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
-        }
+    bool release_only = ext1 && waiting_for_release && !trap && !timer && !pulse;
+    if (release_only && (!initialized || suspended)) {
         finish_cycle(true);
         return;
     }
@@ -386,9 +394,11 @@ void app_main(void)
             if (nvs) {
                 nvs_close(nvs);
                 report.recovery = "STORAGE_ERROR";
-                try_report(&report);
+                if (!release_only) {
+                    try_report(&report);
+                }
             }
-            finish_cycle(false);
+            finish_cycle(release_only);
             return;
         }
         initialized = true;
@@ -412,28 +422,18 @@ void app_main(void)
         }
     }
 
-    const volatile uint32_t *heartbeat = &ulp_heartbeat;
     consecutive_traps = trap ? consecutive_traps + 1 : 0;
-    if (manual && !suspended && !trap && *heartbeat == last_heartbeat) {
-        // A press can follow sleep entry before the next ULP sample.
-        vTaskDelay(pdMS_TO_TICKS(150));
-    }
     if (!suspended && fault == HEALTHY) {
-        fault = snapshot(&saved);
+        fault = trap ? snapshot(&saved) : probe_ulp(&saved);
     }
     if (trap) {
         record_fault(TRAP);
-    } else if (!suspended && fault == HEALTHY && *heartbeat == last_heartbeat) {
-        fault = STALL;
     }
     if (fault != HEALTHY) {
         record_fault(fault);
     }
     if (suspended || trap || fault != HEALTHY) {
         suspended = !recover(!suspended);
-        if (!suspended) {
-            ulp_start_time = time(NULL);
-        }
         report.recovery = suspended ? "FAILED" : "RECOVERED";
         if (!suspended && starting && !trap && fault == HEALTHY && !timer) {
             report.recovery = "STARTED";
@@ -442,9 +442,7 @@ void app_main(void)
         restart_guard = 0;
     }
     if (!suspended) {
-        ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
-        last_heartbeat = *heartbeat;
-        report.heartbeat = last_heartbeat;
+        report.heartbeat = ulp_heartbeat;
         report.ulp_uptime_s = now >= ulp_start_time ? now - ulp_start_time : 0;
         report.gpio = ulp_raw_level;
     }
@@ -459,9 +457,32 @@ void app_main(void)
     }
     report.checkpointed = err == ESP_OK;
     report.count = saved.count;
-    try_report(&report);
+    if (!release_only) {
+        try_report(&report);
+    }
 
-    if (suspended && consecutive_traps < 3 && report.checkpointed && restart_guard != RESTART_PENDING) {
+    // A fault signalled while the CPU was reporting cannot wake it again.
+    if (!suspended && !release_only) {
+        yield_to_restart();
+        fault = probe_ulp(&saved);
+        if (fault != HEALTHY) {
+            record_fault(fault);
+            suspended = !recover(true);
+            if (err == ESP_OK) {
+                err = checkpoint(nvs, saved);
+                if (err != ESP_OK) {
+                    diagnostics.nvs_errors++;
+                    ESP_LOGE(TAG, "Recovery checkpoint failed: %s", esp_err_to_name(err));
+                }
+            }
+        }
+        saved_check = count_check(saved.count, saved.level);
+    }
+    if (!suspended) {
+        ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
+    }
+
+    if (suspended && consecutive_traps < 3 && err == ESP_OK && restart_guard != RESTART_PENDING) {
         // The failed ULP is stopped; require a durable final reading before resetting.
         yield_to_restart();
         err = checkpoint(nvs, saved);
@@ -477,5 +498,5 @@ void app_main(void)
     if (nvs) {
         nvs_close(nvs);
     }
-    finish_cycle(false);
+    finish_cycle(release_only);
 }

@@ -37,7 +37,7 @@ class FirmwareTests(unittest.TestCase):
         for scenario in ("bounce", "threshold", "trap", "stall", "retries", "storage", "commit",
                          "uptime", "button", "backoff", "regression", "invalid", "corrupt_count",
                          "brief_progress", "software_reset", "watchdog", "restart_checkpoint",
-                         "corrupt_saved", "corrupt_raw"):
+                         "corrupt_saved", "corrupt_raw", "selector", "report_fault"):
             with self.subTest(scenario=scenario):
                 subprocess.run([self.bin_dir / "meter", scenario], check=True, timeout=5)
 

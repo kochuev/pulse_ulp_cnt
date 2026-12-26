@@ -71,9 +71,14 @@ failed checkpoint during operation leaves counting active but suppresses the
 new MQTT pulse total. Unchanged readings do not require a flash write.
 
 The ULP checks its GPIO state before indexing a count slot. Each slot has an
-integrity word written before publishing the new stable level. An invalid slot
-latches a fault and signals the CPU once. The CPU also checks for count
-regression, a stalled heartbeat and ULP traps. It stops and resets the ULP,
+integrity word written before publishing the new stable level. The selector
+uses distinct 32-bit patterns for low, high and unknown, so a single flipped
+bit cannot select another valid slot. An invalid selector or slot latches a
+fault and signals the CPU once. The CPU checks for fresh heartbeat progress
+over 80 ms on wake and again after reporting, before sleep. A button release
+without a report needs only the wake check. Faults found after reporting are
+handled before sleep and appear in the next successful report. The CPU also
+checks for count regression and ULP traps. It stops and resets the ULP,
 retaining the latest validated reading rather than trusting a corrupt slot.
 Partial debounce samples are discarded. Each of up to three attempts requires
 two samples in the first 80 ms, further heartbeat progress in the next 80 ms
