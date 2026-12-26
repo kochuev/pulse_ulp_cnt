@@ -77,10 +77,16 @@ Pulses during downtime cannot be reconstructed.
 
 ## Reporting and diagnostics
 
-The CPU samples the battery before enabling Wi-Fi. Up to three connection
-attempts share a 10-second Wi-Fi budget. If available, the cached AP channel
+The CPU samples the battery before enabling Wi-Fi. It configures the station
+before starting the driver, waits for `WIFI_EVENT_STA_START` before connecting
+and waits for an IP address before starting MQTT. Station startup and up to
+three connection attempts share a 10-second Wi-Fi budget. If available, the cached AP channel
 and BSSID get the first attempt (up to 3 seconds). Normal scans wait up to
-7 seconds each within the remaining budget. An early disconnect allows a retry.
+7 seconds each within the remaining budget. An early disconnect allows a retry
+without reconfiguring the station unless switching away from the cached AP.
+A station stop or system restart interrupts reporting rather than triggering
+another connection attempt. To attach the native USB monitor without requesting
+a reset on startup, use `idf.py -B build/idf61 -p PORT monitor --no-reset`.
 Serial logs distinguish Wi-Fi disconnects and timeouts from MQTT broker refusals,
 transport errors and missing acknowledgments.
 
@@ -129,8 +135,8 @@ include cycles with skipped or failed reports and require no extra NVS writes.
 
 ## Validation
 
-Run `python3 tests/test_firmware.py` with a host C compiler. The simulator
-executes the production sampling and wakeup code with hardware calls stubbed.
+Run `python3 tests/test_firmware.py` with a host C compiler. The simulators
+exercise sampling, wakeup and Wi-Fi reporting with hardware and network calls stubbed.
 
 Before deployment, use a spare board and a controlled switch or pulse source:
 
