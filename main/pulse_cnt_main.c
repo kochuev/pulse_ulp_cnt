@@ -52,6 +52,7 @@ static RTC_DATA_ATTR uint64_t total_active_us;
 static RTC_DATA_ATTR bool waiting_for_release;
 static RTC_DATA_ATTR time_t timer_deadline;
 static RTC_DATA_ATTR time_t retry_after;
+static RTC_DATA_ATTR time_t integrity_report_after;
 static RTC_DATA_ATTR uint32_t wifi_failures;
 static RTC_DATA_ATTR uint32_t mqtt_failures;
 static RTC_DATA_ATTR uint32_t consecutive_failures;
@@ -151,9 +152,19 @@ static fault_t snapshot(reading_t *reading)
             }
         }
         uint32_t count = counts[current];
+        uint32_t second = counts[current + SLOT_COUNT];
+        uint32_t third = counts[current + 2 * SLOT_COUNT];
         uint32_t check = slot_checks[current];
         if (*level != selector) {
             continue;
+        }
+        if (count != second || count != third) {
+            corrected = true;
+            if (second == third) {
+                count = second;
+            } else if (count != second && count != third) {
+                return INVALID_STATE;
+            }
         }
         if (current == LEVEL_UNKNOWN || check != count_check(count, current)) {
             return INVALID_STATE;
@@ -208,7 +219,7 @@ static esp_err_t start_ulp(reading_t reading)
     if (err != ESP_OK) {
         return err;
     }
-    ulp_counts[reading.level] = reading.count;
+    write_count(ulp_counts, reading.level, reading.count);
     ulp_checks[reading.level] = count_check(reading.count, reading.level);
     ulp_stable_level = encode_slot(reading.level);
     err = ulp_set_wakeup_period(0, ULP_SLEEP_US);
@@ -283,7 +294,7 @@ static const char *reset_name(esp_reset_reason_t reason)
     }
 }
 
-static void try_report(report_t *report)
+static void try_report(report_t *report, bool integrity_fault)
 {
     if (!report->manual && time(NULL) < retry_after) {
         return;
@@ -296,6 +307,9 @@ static void try_report(report_t *report)
     report_result_t result = publish_report(report);
     yield_to_restart();
     if (result == REPORT_OK) {
+        if (integrity_fault) {
+            integrity_report_after = time(NULL) + 60;
+        }
         consecutive_failures = 0;
         retry_after = 0;
         watchdog_until = 0;
@@ -314,7 +328,7 @@ static void try_report(report_t *report)
     ESP_LOGW(TAG, "Report retry in %u s", delay_s);
 }
 
-static void finish_cycle(bool release_only)
+static void finish_cycle(bool preserve_deadline)
 {
     yield_to_restart();
     ESP_ERROR_CHECK(rtc_gpio_init(BUTTON_GPIO));
@@ -326,7 +340,7 @@ static void finish_cycle(bool release_only)
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(1ULL << BUTTON_GPIO,
         waiting_for_release ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW));
     time_t now = time(NULL);
-    if (!release_only) {
+    if (!preserve_deadline) {
         timer_deadline = now + CONFIG_PROJECT_DEEP_SLEEP_INTERVAL_SEC;
         // A pending retry that became due during this wake uses the one-second minimum.
         if (retry_after != 0 && retry_after < timer_deadline) {
@@ -434,7 +448,7 @@ void app_main(void)
                 nvs_close(nvs);
                 report.recovery = "STORAGE_ERROR";
                 if (!release_only) {
-                    try_report(&report);
+                    try_report(&report, false);
                 }
             }
             finish_cycle(release_only);
@@ -503,8 +517,16 @@ void app_main(void)
     }
     report.checkpointed = err == ESP_OK;
     report.count = saved.count;
-    if (!release_only) {
-        try_report(&report);
+    bool integrity_fault = fault == INVALID_STATE || fault == REGRESSION;
+    bool defer_fault = integrity_fault && pulse && !manual && !trap && !timer && !suspended &&
+                       !retry_after && time(NULL) < integrity_report_after;
+    if (defer_fault) {
+        // Repeated fault wakes must not keep pushing the next report into the future.
+        if (timer_deadline > integrity_report_after) {
+            timer_deadline = integrity_report_after;
+        }
+    } else if (!release_only) {
+        try_report(&report, integrity_fault);
     }
 
     // A fault signalled while the CPU was reporting cannot wake it again.
@@ -544,5 +566,5 @@ void app_main(void)
     if (nvs) {
         nvs_close(nvs);
     }
-    finish_cycle(release_only);
+    finish_cycle(release_only || defer_fault);
 }

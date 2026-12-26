@@ -74,8 +74,11 @@ unreadable initial checkpoint prevents startup until a later timer retry. A
 failed checkpoint during operation leaves counting active but suppresses the
 new MQTT pulse total. Unchanged readings do not require a flash write.
 
-The ULP checks its GPIO state before indexing a count slot. Each slot has an
-integrity word written before publishing the new stable level. The selector
+The ULP checks its GPIO state before indexing a count slot. It writes three
+copies of the count and an integrity word before publishing the new stable
+level. The extra copies use 24 bytes of RTC memory. If the copies disagree,
+the CPU requires two identical values that also pass the integrity and
+regression checks. Otherwise it keeps the last trusted reading. The selector
 uses distinct 32-bit patterns for low, high and unknown, so a single flipped
 bit cannot select another valid slot. An invalid selector or slot latches a
 fault and signals the CPU once. During recovery the CPU can correct a single
@@ -124,6 +127,12 @@ until a report succeeds. Earlier timer or pulse wakes still checkpoint the
 reading without enabling the radio or postponing the retry. If a deferred retry
 becomes due before sleep entry, the CPU schedules a one-second wake instead
 of waiting a full reporting interval. Success restores the regular interval.
+
+After a successful integrity-fault report, repeated ULP integrity wakes
+within 60 seconds still recover and checkpoint the count without starting
+Wi-Fi. The next report is due by the end of that window; repeated faults
+do not extend it. Normal pulse reports, timer wakes, failed recovery and
+manual reports bypass this limit. Network failure backoff still applies.
 
 On boards with an active-low FLASH/BOOT button on GPIO0, press it during deep
 sleep to request an immediate report and refresh MQTT discovery, even during
