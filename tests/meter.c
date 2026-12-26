@@ -58,7 +58,7 @@ static int load(void)
     stall_until_reload = false;
     raw_level = LEVEL_UNKNOWN;
     stable_level = SLOT_UNKNOWN;
-    counts[0] = counts[1] = counts[2] = 0;
+    memset((void *)counts, 0, sizeof(counts));
     memset((void *)checks, 0, sizeof(checks));
     state_fault = 0;
     if (reset_in_load) {
@@ -178,6 +178,7 @@ static int wake(int reason)
         initialized = false;
         saved = (reading_t){0};
         retry_after = 0;
+        integrity_report_after = 0;
     }
     int result = setjmp(exit_point);
     if (!result) {
@@ -331,6 +332,7 @@ int main(int argc, char **argv)
         assert(state_fault && wakes == before + 1);
         assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101173);
         assert(last.diagnostics.invalid_states == 1 && !state_fault);
+        clock_s += 60;
         samples(true, 5);
         samples(false, 5);
         stable_level ^= 1U << 31;
@@ -339,6 +341,7 @@ int main(int argc, char **argv)
         assert(last.diagnostics.invalid_states == 2 && !state_fault);
     } else if (!strcmp(scenario, "selector_bad_count")) {
         counts[1] = 999999;
+        counts[1 + SLOT_COUNT] = 999999;
         stable_level ^= 1;
         samples(true, 1);
         assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101167);
@@ -359,7 +362,7 @@ int main(int argc, char **argv)
         assert(last.checkpointed && (uint32_t)stored == 101168);
     } else if (!strcmp(scenario, "regression")) {
         uint32_t slot = decode_slot(stable_level);
-        counts[slot] = 1;
+        write_count(counts, slot, 1);
         checks[slot] = count_check(1, slot);
         samples(true, 4);
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
@@ -367,6 +370,53 @@ int main(int argc, char **argv)
         assert(last.count == 101167 && last.checkpointed && loads == 2);
         samples(false, 5);
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == 101168);
+    } else if (!strcmp(scenario, "count_vote")) {
+        for (unsigned copy = 0; copy < 3; ++copy) {
+            for (int i = 0; i < 5; ++i) {
+                samples(false, 5);
+                samples(true, 5);
+            }
+            counts[1 + copy * SLOT_COUNT] ^= 1;
+            samples(true, 1);
+            assert(state_fault && wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+            assert(last.count == 101172 + 5 * copy && (uint32_t)stored == last.count);
+            assert(last.diagnostics.invalid_states == copy + 1 && !state_fault);
+            clock_s += 60;
+        }
+    } else if (!strcmp(scenario, "no_majority")) {
+        samples(false, 5);
+        samples(true, 5);
+        counts[1 + SLOT_COUNT]++;
+        counts[1 + 2 * SLOT_COUNT] += 2;
+        samples(true, 1);
+        assert(state_fault && wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+        assert(last.count == 101167 && last.diagnostics.invalid_states == 1);
+    } else if (!strcmp(scenario, "fault_cooldown")) {
+        for (unsigned i = 0; i < 8; ++i) {
+            samples(false, 5);
+            samples(true, 5);
+            raw_level = UINT32_MAX;
+            samples(true, 1);
+            assert(state_fault && wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+            assert(!stopped && !state_fault && reports == 2);
+            assert((uint32_t)stored == 101168 + i && diagnostics.invalid_states == i + 1);
+            if (i) {
+                assert(timer_us == (60 - i) * 1000000ULL);
+            }
+            clock_s++;
+        }
+        clock_s += 52;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && reports == 3);
+        assert(last.count == 101175 && last.diagnostics.invalid_states == 8);
+    } else if (!strcmp(scenario, "fault_override")) {
+        raw_level = UINT32_MAX;
+        samples(true, 1);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && reports == 2);
+        samples(false, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && reports == 3);
+        raw_level = UINT32_MAX;
+        samples(false, 1);
+        assert(wake(ESP_SLEEP_WAKEUP_EXT1) == 1 && reports == 4 && last.manual);
     } else if (!strcmp(scenario, "invalid") || !strcmp(scenario, "corrupt_count")) {
         if (!strcmp(scenario, "invalid")) {
             stable_level = UINT32_MAX;

@@ -5,6 +5,7 @@
 #define GPIO_SETTLE_US 500U
 #define STABLE_SAMPLES 3U
 #define LEVEL_UNKNOWN 2U
+#define SLOT_COUNT 3U
 
 // Publish the slot selector in one word. No single bit flip selects another slot.
 #define SLOT_LOW 0xAAAAAAAAU
@@ -24,4 +25,11 @@ static inline uint32_t decode_slot(uint32_t slot)
 static inline uint32_t count_check(uint32_t count, uint32_t level)
 {
     return count ^ (0xD3715A29U + level);
+}
+
+static inline void write_count(volatile uint32_t *counts, uint32_t level, uint32_t count)
+{
+    counts[level] = count;
+    counts[level + SLOT_COUNT] = count;
+    counts[level + 2 * SLOT_COUNT] = count;
 }

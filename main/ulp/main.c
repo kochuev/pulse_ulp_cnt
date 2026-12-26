@@ -29,8 +29,8 @@
 // Shared variables (visible to main CPU)
 //--------------------------------------------------
 // Publish the count first, then switch slots so a trap cannot split an edge.
-volatile uint32_t counts[3];
-volatile uint32_t checks[3];
+volatile uint32_t counts[3 * SLOT_COUNT];
+volatile uint32_t checks[SLOT_COUNT];
 volatile uint32_t state_fault;
 volatile uint32_t stable_level = SLOT_UNKNOWN;
 volatile uint32_t raw_level = LEVEL_UNKNOWN;
@@ -81,8 +81,11 @@ int main(void)
         return 0;
     }
     uint32_t previous = decode_slot(stable_level);
-    if (previous > LEVEL_UNKNOWN || raw_level > LEVEL_UNKNOWN ||
-        checks[previous] != count_check(counts[previous], previous)) {
+    uint32_t previous_count = previous < SLOT_COUNT ? counts[previous] : 0;
+    if (previous >= SLOT_COUNT || raw_level > LEVEL_UNKNOWN ||
+        counts[previous + SLOT_COUNT] != previous_count ||
+        counts[previous + 2 * SLOT_COUNT] != previous_count ||
+        checks[previous] != count_check(previous_count, previous)) {
         state_fault = 1;
         ulp_riscv_wakeup_main_processor();
         return 0;
@@ -106,13 +109,13 @@ int main(void)
     bool wake = false;
     if (level != previous && ++consecutive >= STABLE_SAMPLES) {
         bool falling = previous == 1 && level == 0;
-        uint32_t count = counts[previous] + falling;
+        uint32_t count = previous_count + falling;
         if (falling && !count) {
             state_fault = 1;
             ulp_riscv_wakeup_main_processor();
             return 0;
         }
-        counts[level] = count;
+        write_count(counts, level, count);
         checks[level] = count_check(count, level);
         stable_level = encode_slot(level);
         if (falling) {
