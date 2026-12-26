@@ -1,7 +1,7 @@
 /*
  * ULP-RISC-V pulse counter with edge detection and debounce.
  * Optional LED flash and UART debug output (controlled by ULP_DEBUG_ENABLED).
- * Wakes main CPU every 10 pulses.
+ * Wakes the main CPU at the configured pulse threshold.
  */
 
 #include <stdint.h>
@@ -24,18 +24,16 @@
 #define PULSE_GPIO      GPIO_NUM_21
 #define LED_GPIO        GPIO_NUM_15
 #define UART_TXD_GPIO   GPIO_NUM_5
-#define DEBOUNCE_US     2000000U
-#define SAMPLE_US       (ULP_SLEEP_US + GPIO_SETTLE_MS * 1000U)
-#define DEBOUNCE_SAMPLES ((DEBOUNCE_US + SAMPLE_US - 1U) / SAMPLE_US)
-
-static uint32_t debounce_remaining;
 
 //--------------------------------------------------
 // Shared variables (visible to main CPU)
 //--------------------------------------------------
-volatile uint32_t pulse_count = 0;
-volatile uint32_t last_gpio_level = true;  // assume idle high
+// Publish the count first, then switch slots so a trap cannot split an edge.
+volatile uint32_t counts[3];
+volatile uint32_t stable_level = LEVEL_UNKNOWN;
+volatile uint32_t raw_level = LEVEL_UNKNOWN;
 volatile uint32_t heartbeat = 0;
+static uint32_t consecutive;
 
 //--------------------------------------------------
 // Debug/LED support (optional)
@@ -77,7 +75,6 @@ static void ulp_debug_print_pulse(uint32_t count)
 //--------------------------------------------------
 int main(void)
 {
-    heartbeat = (heartbeat + 1) & 0xFFFFFFFF;
     ulp_debug_init();
 
     // Configure pulse input
@@ -86,33 +83,31 @@ int main(void)
     ulp_riscv_gpio_pullup(PULSE_GPIO);
     ulp_riscv_gpio_pulldown_disable(PULSE_GPIO);
 
-    ulp_riscv_delay_cycles(GPIO_SETTLE_MS * ULP_RISCV_CYCLES_PER_MS);
+    ulp_riscv_delay_cycles(GPIO_SETTLE_US * ULP_RISCV_CYCLES_PER_US);
+    uint32_t level = ulp_riscv_gpio_get_level(PULSE_GPIO);
+    ulp_riscv_gpio_pullup_disable(PULSE_GPIO);
 
-    bool level = ulp_riscv_gpio_get_level(PULSE_GPIO);
-
-    // Ignore bounce on both edges without keeping the ULP awake.
-    if (debounce_remaining != 0) {
-        if (--debounce_remaining != 0) {
-            return 0;
-        }
-        if (!last_gpio_level && pulse_count % CONFIG_ULP_WAKEUP_PULSE_COUNT == 0) {
-            #if CONFIG_ULP_DEBUG_ENABLED
-            ulp_riscv_print_str("Waking main CPU\n");
-            #endif
-            ulp_riscv_wakeup_main_processor();
-        }
+    if (raw_level != level) {
+        raw_level = level;
+        consecutive = 0;
     }
-
-    if (level != last_gpio_level) {
-        last_gpio_level = level;
-        debounce_remaining = DEBOUNCE_SAMPLES;
-        if (!level) {
-            pulse_count++;
+    bool wake = false;
+    if (level != stable_level && ++consecutive >= STABLE_SAMPLES) {
+        uint32_t previous = stable_level;
+        bool falling = previous == 1 && level == 0;
+        uint32_t count = counts[previous] + falling;
+        counts[level] = count;
+        stable_level = level;
+        if (falling) {
             ulp_debug_led_on();
-            ulp_debug_print_pulse(pulse_count);
+            ulp_debug_print_pulse(count);
             ulp_debug_led_off();
+            wake = count % CONFIG_ULP_WAKEUP_PULSE_COUNT == 0;
         }
     }
-
+    heartbeat++;
+    if (wake) {
+        ulp_riscv_wakeup_main_processor();
+    }
     return 0;
 }

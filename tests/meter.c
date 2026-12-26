@@ -1,0 +1,162 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <string.h>
+#include "../main/telemetry.h"
+
+static bool pin, pullup;
+static int wakes;
+#define CONFIG_ULP_WAKEUP_PULSE_COUNT 10
+#define CONFIG_PROJECT_DEEP_SLEEP_INTERVAL_SEC 900
+#define ulp_riscv_gpio_init(x) ((void)0)
+#define ulp_riscv_gpio_input_enable(x) ((void)0)
+#define ulp_riscv_gpio_pullup(x) (pullup = true)
+#define ulp_riscv_gpio_pulldown_disable(x) ((void)0)
+#define ulp_riscv_gpio_pullup_disable(x) (pullup = false)
+#define ulp_riscv_delay_cycles(x) ((void)0)
+#define ulp_riscv_gpio_get_level(x) (assert(pullup), pin)
+#define ulp_riscv_wakeup_main_processor() (++wakes)
+#define main sample
+#include "../main/ulp/main.c"
+#undef main
+
+static void samples(bool high, unsigned n)
+{
+    pin = high;
+    while (n--) {
+        sample();
+        assert(!pullup);
+    }
+}
+
+typedef int esp_err_t, nvs_handle_t, esp_reset_reason_t, esp_sleep_wakeup_cause_t;
+enum { ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT };
+enum { ESP_RST_POWERON, ESP_RST_SW, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT, ESP_RST_PANIC,
+       ESP_RST_TASK_WDT, ESP_RST_INT_WDT, ESP_RST_WDT };
+enum { BOOT, ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_ULP, ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG, REBOOT };
+static int cause, reset, loads, writes, read_error, commit_error;
+static bool stopped, reset_done, broken, has_reading;
+static uint64_t stored;
+static jmp_buf exit_point;
+static report_t last;
+
+static int load(void)
+{
+    assert(stopped && reset_done);
+    reset_done = false;
+    loads++;
+    heartbeat = consecutive = 0;
+    raw_level = stable_level = LEVEL_UNKNOWN;
+    counts[0] = counts[1] = counts[2] = 0;
+    return ESP_OK;
+}
+
+#define ulp_stable_level stable_level
+static volatile uint32_t *ulp_counts = counts;
+#define ulp_raw_level raw_level
+static const volatile uint32_t *shared_heartbeat = &heartbeat;
+#define ulp_heartbeat (*shared_heartbeat)
+#define ulp_riscv_timer_stop() (stopped = true)
+#define ulp_riscv_reset() (assert(stopped), reset_done = true)
+#define ulp_riscv_load_binary(a,b) load()
+#define ulp_set_wakeup_period(a,b) ESP_OK
+#define ulp_riscv_run() (stopped = false, ESP_OK)
+#define RTC_DATA_ATTR
+#define RTC_NOINIT_ATTR
+#define ESP_LOGE(...) ((void)0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
+#define esp_rom_delay_us(x) ((void)0)
+#define vTaskDelay(x) samples(pin, broken ? 0 : 6)
+#define esp_sleep_get_wakeup_cause() current_cause()
+#define esp_reset_reason() current_reset()
+#define esp_sleep_pd_config(a,b) ESP_OK
+#define esp_sleep_enable_timer_wakeup(t) ESP_OK
+#define esp_sleep_enable_ulp_wakeup() (assert(!stopped), ESP_OK)
+#define esp_timer_get_time() 1000
+#define esp_deep_sleep_start() longjmp(exit_point, 1)
+#define esp_restart() longjmp(exit_point, 2)
+#define nvs_flash_init() ESP_OK
+#define nvs_open(a,b,out) (*(out) = 1, ESP_OK)
+#define nvs_close(n) ((void)0)
+#define nvs_get_u64(n,k,out) (read_error ? read_error : has_reading ? (*(out) = stored, ESP_OK) : ESP_ERR_NVS_NOT_FOUND)
+#define nvs_get_u32(n,k,out) (*(out) = 101167, ESP_OK)
+#define nvs_set_u64(n,k,v) (writes++, has_reading = true, stored = (v), ESP_OK)
+#define nvs_commit(n) commit_error
+static int current_cause(void) { return cause; }
+static int current_reset(void) { return reset; }
+void publish_report(const report_t *report) { last = *report; }
+#include "../main/pulse_cnt_main.c"
+
+static int wake(int reason)
+{
+    cause = reason;
+    reset = reason == BOOT ? ESP_RST_POWERON : reason == REBOOT ? ESP_RST_SW : ESP_RST_DEEPSLEEP;
+    int result = setjmp(exit_point);
+    if (!result) {
+        app_main();
+    }
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    const char *scenario = argv[1];
+    if (!strcmp(scenario, "storage")) {
+        read_error = ESP_ERR_INVALID_STATE;
+        assert(wake(BOOT) == 1);
+        assert(!writes && !loads && !last.checkpointed);
+        read_error = 0;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+        assert(last.count == 101167);
+        return 0;
+    }
+    assert(wake(BOOT) == 1);
+    assert(last.count == 101167 && last.checkpointed && stable_level == 0);
+    samples(true, 5);
+    if (!strcmp(scenario, "bounce")) {
+        samples(false, 2);
+        samples(true, 1);
+        samples(false, 1);
+        samples(true, 5);
+        assert(counts[stable_level] == 101167);
+        samples(false, 200);
+        assert(counts[stable_level] == 101168);
+    } else if (!strcmp(scenario, "threshold")) {
+        for (int i = 0; i < 10; i++) {
+            samples(false, 5);
+            samples(true, 93);
+        }
+        assert(wakes == 1 && counts[stable_level] == 101177);
+    } else if (!strcmp(scenario, "trap")) {
+        samples(false, 4);
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
+        assert(loads == 2 && last.count == 101168 && last.diagnostics.traps == 1);
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
+        assert(stopped && last.diagnostics.failures == 1);
+    } else if (!strcmp(scenario, "stall")) {
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && loads == 1);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && loads == 2);
+        assert(last.diagnostics.hangs == 1 && last.heartbeat >= 2);
+    } else if (!strcmp(scenario, "retries")) {
+        broken = true;
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 2);
+        assert(stopped && loads == 4 && last.checkpointed);
+        initialized = false;
+        assert(wake(REBOOT) == 1);
+        assert(stopped && loads == 7 && last.diagnostics.failures == 2);
+    } else if (!strcmp(scenario, "commit")) {
+        broken = true;
+        commit_error = ESP_ERR_INVALID_STATE;
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
+        assert(!last.checkpointed && last.diagnostics.nvs_errors == 1);
+        commit_error = 0;
+        broken = false;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+        assert(last.checkpointed && writes == 3);
+    } else {
+        assert(false);
+    }
+}

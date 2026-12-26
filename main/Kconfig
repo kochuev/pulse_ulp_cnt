@@ -2,12 +2,14 @@ menu "Project Configuration"
 
 config PROJECT_DEEP_SLEEP_INTERVAL_SEC
 	int "Deep sleep timer interval (seconds)"
-	default 30
+	range 1 86400
+	default 900
 	help
 		Interval in seconds for esp_sleep_enable_timer_wakeup.
 
 config ULP_WAKEUP_PULSE_COUNT
 	int "Number of pulses to wake up main CPU"
+	range 1 1000000
 	default 10
 	help
 		Wake up main CPU after this many pulses detected by ULP.
