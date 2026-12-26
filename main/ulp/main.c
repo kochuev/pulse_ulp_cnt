@@ -32,7 +32,7 @@
 volatile uint32_t counts[3];
 volatile uint32_t checks[3];
 volatile uint32_t state_fault;
-volatile uint32_t stable_level = LEVEL_UNKNOWN;
+volatile uint32_t stable_level = SLOT_UNKNOWN;
 volatile uint32_t raw_level = LEVEL_UNKNOWN;
 volatile uint32_t heartbeat = 0;
 static uint32_t consecutive;
@@ -80,7 +80,7 @@ int main(void)
     if (state_fault) {
         return 0;
     }
-    uint32_t previous = stable_level;
+    uint32_t previous = decode_slot(stable_level);
     if (previous > LEVEL_UNKNOWN || raw_level > LEVEL_UNKNOWN ||
         checks[previous] != count_check(counts[previous], previous)) {
         state_fault = 1;
@@ -114,7 +114,7 @@ int main(void)
         }
         counts[level] = count;
         checks[level] = count_check(count, level);
-        stable_level = level;
+        stable_level = encode_slot(level);
         if (falling) {
             ulp_debug_led_on();
             ulp_debug_print_pulse(count);
