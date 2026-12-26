@@ -5,6 +5,7 @@
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_event.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -61,7 +62,10 @@ static RTC_DATA_ATTR uint8_t bssid[6];
 static RTC_DATA_ATTR time_t next_discovery;
 static RTC_DATA_ATTR uint8_t wifi_reason;
 
-enum { GOT_IP = BIT0, DISCONNECTED = BIT1, SENT = BIT2, FAILED = BIT3 };
+enum {
+    GOT_IP = BIT0, DISCONNECTED = BIT1, SENT = BIT2, FAILED = BIT3,
+    STA_STARTED = BIT4, STA_STOPPED = BIT5, STOP_REQUESTED = BIT6,
+};
 static EventGroupHandle_t events;
 static uint8_t disconnect_reason;
 static int8_t rssi;
@@ -74,10 +78,24 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == IP_EVENT) {
         xEventGroupSetBits(events, GOT_IP);
-    } else {
+    } else if (id == WIFI_EVENT_STA_START) {
+        xEventGroupSetBits(events, STA_STARTED);
+    } else if (id == WIFI_EVENT_STA_STOP) {
+        if (!(xEventGroupGetBits(events) & STOP_REQUESTED)) {
+            ESP_LOGW(TAG, "Wi-Fi station stopped unexpectedly");
+        }
+        xEventGroupSetBits(events, STA_STOPPED);
+    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         disconnect_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
         xEventGroupSetBits(events, DISCONNECTED);
     }
+}
+
+static void wifi_shutdown(void)
+{
+    // Registered after the default Wi-Fi handler, so this runs before its esp_wifi_stop().
+    xEventGroupSetBits(events, STOP_REQUESTED | STA_STOPPED);
+    ESP_LOGW(TAG, "System restart requested during Wi-Fi reporting");
 }
 
 static void record_disconnect(void)
@@ -95,36 +113,64 @@ static TickType_t wifi_wait(int64_t deadline, int64_t limit_ms)
     return pdMS_TO_TICKS(remaining_ms < limit_ms ? remaining_ms : limit_ms);
 }
 
-static esp_err_t connect_wifi(int64_t deadline)
+static esp_err_t configure_station(bool cached)
 {
     wifi_config_t config = {
         .sta = {
             .ssid = CONFIG_PROJECT_WIFI_SSID,
             .password = CONFIG_PROJECT_WIFI_PASS,
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            .channel = cached ? channel : 0,
+            .bssid_set = cached,
         },
     };
+    if (cached) {
+        memcpy(config.sta.bssid, bssid, sizeof(bssid));
+    }
+    return esp_wifi_set_config(WIFI_IF_STA, &config);
+}
+
+static esp_err_t connect_wifi(int64_t deadline)
+{
+    EventBits_t bits = xEventGroupWaitBits(events, STA_STARTED | STA_STOPPED, pdFALSE, pdFALSE,
+                                          wifi_wait(deadline, 10000));
+    if (bits & STA_STOPPED) {
+        return ESP_ERR_WIFI_STOP_STATE;
+    }
+    if (!(bits & STA_STARTED)) {
+        ESP_LOGE(TAG, "Timed out waiting for Wi-Fi station start");
+        return ESP_ERR_TIMEOUT;
+    }
+    bool cached = channel != 0;
     esp_err_t err = ESP_ERR_TIMEOUT;
     for (int attempt = 1; attempt <= 3; ++attempt) {
+        if (xEventGroupGetBits(events) & STA_STOPPED) {
+            return ESP_ERR_WIFI_STOP_STATE;
+        }
         if (!wifi_wait(deadline, 10000)) {
             return ESP_ERR_TIMEOUT;
         }
-        bool cached = attempt == 1 && channel != 0;
-        config.sta.channel = cached ? channel : 0;
-        config.sta.bssid_set = cached;
-        if (cached) {
-            memcpy(config.sta.bssid, bssid, sizeof(bssid));
+        if (cached && attempt > 1) {
+            cached = false;
+            ESP_RETURN_ON_ERROR(configure_station(false), TAG, "Clear cached AP");
         }
-        ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "Station configuration");
-        xEventGroupClearBits(events, GOT_IP | DISCONNECTED);
+        if (xEventGroupClearBits(events, GOT_IP | DISCONNECTED) & STA_STOPPED) {
+            return ESP_ERR_WIFI_STOP_STATE;
+        }
         err = esp_wifi_connect();
+        if (err == ESP_ERR_WIFI_STOP_STATE || err == ESP_ERR_WIFI_NOT_STARTED) {
+            return err;
+        }
         if (err != ESP_OK) {
             channel = 0;
             ESP_LOGW(TAG, "Wi-Fi attempt %d: %s", attempt, esp_err_to_name(err));
             continue;
         }
-        EventBits_t bits = xEventGroupWaitBits(events, GOT_IP | DISCONNECTED, pdTRUE, pdFALSE,
-                                              wifi_wait(deadline, cached ? 3000 : 7000));
+        bits = xEventGroupWaitBits(events, GOT_IP | DISCONNECTED | STA_STOPPED, pdFALSE, pdFALSE,
+                                   wifi_wait(deadline, cached ? 3000 : 7000));
+        if (bits & STA_STOPPED) {
+            return ESP_ERR_WIFI_STOP_STATE;
+        }
         if ((bits & GOT_IP) && !(bits & DISCONNECTED)) {
             wifi_ap_record_t ap;
             ESP_RETURN_ON_ERROR(esp_wifi_sta_get_ap_info(&ap), TAG, "AP information");
@@ -144,7 +190,11 @@ static esp_err_t connect_wifi(int64_t deadline)
         if (attempt < 3 && wifi_wait(deadline, 500)) {
             ESP_RETURN_ON_ERROR(esp_wifi_disconnect(), TAG, "Cancel Wi-Fi connection");
             // Drain the intentional disconnect before starting the next attempt.
-            xEventGroupWaitBits(events, DISCONNECTED, pdTRUE, pdFALSE, wifi_wait(deadline, 500));
+            bits = xEventGroupWaitBits(events, DISCONNECTED | STA_STOPPED, pdFALSE, pdFALSE,
+                                       wifi_wait(deadline, 500));
+            if (bits & STA_STOPPED) {
+                return ESP_ERR_WIFI_STOP_STATE;
+            }
         }
     }
     return err;
@@ -252,6 +302,9 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 static esp_err_t send_mqtt(const report_t *report)
 {
+    if (xEventGroupGetBits(events) & STA_STOPPED) {
+        return ESP_ERR_WIFI_STOP_STATE;
+    }
     esp_mqtt_client_config_t config = {
         .broker.address.uri = CONFIG_PROJECT_MQTT_URI,
         .session.protocol_ver = MQTT_PROTOCOL_V_3_1_1,
@@ -269,10 +322,12 @@ static esp_err_t send_mqtt(const report_t *report)
         err = esp_mqtt_client_start(client);
     }
     if (err == ESP_OK) {
-        EventBits_t bits = xEventGroupWaitBits(events, SENT | FAILED | DISCONNECTED, pdFALSE, pdFALSE,
+        EventBits_t bits = xEventGroupWaitBits(events, SENT | FAILED | DISCONNECTED | STA_STOPPED, pdFALSE, pdFALSE,
                                               pdMS_TO_TICKS(5000));
         if (!(bits & SENT)) {
-            if (bits & DISCONNECTED) {
+            if (bits & STA_STOPPED) {
+                err = ESP_ERR_WIFI_STOP_STATE;
+            } else if (bits & DISCONNECTED) {
                 record_disconnect();
                 err = ESP_ERR_WIFI_NOT_CONNECT;
             } else if (bits & FAILED) {
@@ -300,8 +355,9 @@ static esp_err_t start_wifi(void)
     ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "Wi-Fi initialization");
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi storage");
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Station mode");
+    ESP_RETURN_ON_ERROR(configure_station(channel != 0), TAG, "Station configuration");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL), TAG, "IP handler");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_event, NULL), TAG, "Wi-Fi handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL), TAG, "Wi-Fi handler");
     return esp_wifi_start();
 }
 
@@ -315,15 +371,25 @@ report_result_t publish_report(const report_t *report)
     report_result_t failure = REPORT_WIFI_FAILED;
     esp_err_t err = events ? start_wifi() : ESP_ERR_NO_MEM;
     if (err == ESP_OK) {
+        esp_err_t hook = esp_register_shutdown_handler(wifi_shutdown);
+        if (hook != ESP_OK) {
+            ESP_LOGW(TAG, "Cannot monitor system restart: %s", esp_err_to_name(hook));
+        }
         err = connect_wifi(start + 10000000);
         if (err == ESP_OK) {
             wifi_ms = (esp_timer_get_time() - start) / 1000;
             err = send_mqtt(report);
-            if (err != ESP_ERR_WIFI_NOT_CONNECT) {
+            if (err != ESP_ERR_WIFI_NOT_CONNECT && err != ESP_ERR_WIFI_STOP_STATE) {
                 failure = REPORT_MQTT_FAILED;
             }
         }
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
+        if (err != ESP_ERR_WIFI_STOP_STATE && err != ESP_ERR_WIFI_NOT_STARTED &&
+            !(xEventGroupSetBits(events, STOP_REQUESTED) & STA_STOPPED)) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
+        }
+        if (hook == ESP_OK) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_unregister_shutdown_handler(wifi_shutdown));
+        }
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s report failed: %s", failure == REPORT_WIFI_FAILED ? "Wi-Fi" : "MQTT",
