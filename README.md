@@ -82,6 +82,15 @@ channel and BSSID first, then falls back to normal scanning. Failed reports
 defer radio use for 1, 2, 4, 8, 16 or 32 minutes, until the next eligible wake.
 This does not delay ULP sampling or the periodic checkpoint.
 
+On boards with an active-low FLASH/BOOT button on GPIO0, press it during deep
+sleep to request an immediate report and refresh MQTT discovery, even during
+retry backoff. The wake cause is `BUTTON` unless a simultaneous ULP trap takes
+priority. Holding the button does not repeat the request. If still held when
+the report finishes, release wakes the CPU briefly to rearm the button without
+another radio connection or restarting the timer. This wake counts toward
+Wakeup Count. Normal timer and ULP wakes remain enabled. Holding BOOT during
+a hardware reset still selects the ROM downloader.
+
 MQTT discovery is retained at `homeassistant/device/esp32s2_gas_meter/config`
 and refreshed on startup and approximately daily. All publications require
 QoS 1 acknowledgments. Existing pulse, battery, voltage, RSSI and hang-count
@@ -92,7 +101,20 @@ failed recovery count, recovery result, wakeup cause, reset reason, last sampled
 GPIO level, Wi-Fi connection time, previous awake duration and NVS error count.
 Hang count tracks silent stalls separately from traps. Diagnostic counters
 survive deep sleep but are not lifetime totals. GPIO is a snapshot, not an
-edge history. Active time excludes bootloader time and the final sleep transition.
+edge history.
+
+The same report includes four Home Assistant diagnostics, reset on a full boot:
+
+| Sensor | JSON key | Meaning |
+| --- | --- | --- |
+| Device Uptime | `uptime_s` | Seconds since boot, including deep sleep |
+| ULP Uptime | `ulp_uptime_s` | Seconds since the last verified ULP start or recovery, zero while suspended |
+| Wakeup Count | `wakeups` | Deep-sleep wakeups, excluding the initial boot |
+| Total Active Time | `total_active_s` | Cumulative CPU awake seconds through the previous completed cycle |
+
+Keep the ESP-IDF RTC-backed system clock enabled for uptime across deep sleep.
+Active time excludes bootloader time and the final sleep transition. The totals
+include cycles with skipped or failed reports and require no extra NVS writes.
 
 ## Validation
 

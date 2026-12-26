@@ -16,10 +16,15 @@ typedef struct {
     uint32_t count;
     uint32_t heartbeat;
     uint32_t gpio;
+    uint32_t uptime_s;
+    uint32_t ulp_uptime_s;
+    uint32_t wakeups;
+    uint32_t total_active_s;
     const char *wake;
     const char *reset;
     const char *recovery;
     bool checkpointed;
+    bool manual;
 } report_t;
 
 void publish_report(const report_t *report);

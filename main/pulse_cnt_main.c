@@ -1,3 +1,5 @@
+#include <time.h>
+#include "driver/rtc_io.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
@@ -17,6 +19,7 @@ extern const uint8_t ulp_main_bin_end[] asm("_binary_ulp_main_bin_end");
 
 #define TAG "GAS_METER"
 #define RESTART_PENDING 0x554c5052U
+#define BUTTON_GPIO GPIO_NUM_0
 
 typedef struct {
     uint32_t count;
@@ -29,6 +32,12 @@ static RTC_DATA_ATTR bool initialized;
 static RTC_DATA_ATTR bool suspended;
 static RTC_DATA_ATTR uint32_t consecutive_traps;
 static RTC_DATA_ATTR reading_t saved;
+static RTC_DATA_ATTR time_t boot_time;
+static RTC_DATA_ATTR time_t ulp_start_time;
+static RTC_DATA_ATTR uint32_t wakeups;
+static RTC_DATA_ATTR uint64_t total_active_us;
+static RTC_DATA_ATTR bool waiting_for_release;
+static RTC_DATA_ATTR time_t timer_deadline;
 // Unlike RTC_DATA_ATTR, this guard must survive esp_restart().
 static RTC_NOINIT_ATTR uint32_t restart_guard;
 
@@ -165,25 +174,70 @@ static const char *reset_name(esp_reset_reason_t reason)
     }
 }
 
+static void finish_cycle(bool release_only)
+{
+    ESP_ERROR_CHECK(rtc_gpio_init(BUTTON_GPIO));
+    ESP_ERROR_CHECK(rtc_gpio_set_direction(BUTTON_GPIO, RTC_GPIO_MODE_INPUT_ONLY));
+    ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(BUTTON_GPIO));
+    ESP_ERROR_CHECK(rtc_gpio_pullup_en(BUTTON_GPIO));
+    // EXT1 is level-triggered. A held button must wake on release, not repeatedly on LOW.
+    waiting_for_release = rtc_gpio_get_level(BUTTON_GPIO) == 0;
+    ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(1ULL << BUTTON_GPIO,
+        waiting_for_release ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW));
+    time_t now = time(NULL);
+    if (!release_only) {
+        timer_deadline = now + CONFIG_PROJECT_DEEP_SLEEP_INTERVAL_SEC;
+    }
+    time_t remaining = timer_deadline > now ? timer_deadline - now : 1;
+    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(remaining * 1000000ULL));
+    uint64_t active_us = esp_timer_get_time();
+    diagnostics.active_ms = active_us / 1000;
+    total_active_us += active_us;
+    esp_deep_sleep_start();
+}
+
 void app_main(void)
 {
     uint32_t causes = esp_sleep_get_wakeup_causes();
     esp_reset_reason_t reset = esp_reset_reason();
+    time_t now = time(NULL);
+    if (reset == ESP_RST_DEEPSLEEP) {
+        wakeups++;
+    } else {
+        boot_time = now;
+        wakeups = 0;
+        total_active_us = 0;
+    }
     bool trap = causes & (1U << ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG);
     bool timer = causes & (1U << ESP_SLEEP_WAKEUP_TIMER);
     bool pulse = causes & (1U << ESP_SLEEP_WAKEUP_ULP);
+    bool ext1 = causes & (1U << ESP_SLEEP_WAKEUP_EXT1);
+    bool manual = ext1 && !waiting_for_release;
+    if (ext1 && waiting_for_release && now >= timer_deadline) {
+        timer = true;
+    }
+    ESP_ERROR_CHECK(esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_AUTO));
+    if (ext1 && waiting_for_release && !trap && !timer && !pulse) {
+        if (initialized && !suspended) {
+            ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
+        }
+        finish_cycle(true);
+        return;
+    }
     if (reset != ESP_RST_DEEPSLEEP && !(reset == ESP_RST_SW && restart_guard == RESTART_PENDING)) {
         restart_guard = 0;
         diagnostics = (diagnostics_t){0};
     }
     report_t report = {
-        .wake = trap ? "TRAP" : timer ? "TIMER" : pulse ? "ULP" : "BOOT",
+        .wake = trap ? "TRAP" : manual ? "BUTTON" : timer ? "TIMER" : pulse ? "ULP" : "BOOT",
+        .manual = manual,
         .reset = reset_name(reset),
         .recovery = "NOT_NEEDED",
         .gpio = LEVEL_UNKNOWN,
+        .uptime_s = now >= boot_time ? now - boot_time : 0,
+        .wakeups = wakeups,
+        .total_active_s = total_active_us / 1000000,
     };
-    ESP_ERROR_CHECK(esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_AUTO));
-    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(CONFIG_PROJECT_DEEP_SLEEP_INTERVAL_SEC * 1000000ULL));
 
     nvs_handle_t nvs = 0;
     esp_err_t err = nvs_flash_init();
@@ -203,7 +257,8 @@ void app_main(void)
                 report.recovery = "STORAGE_ERROR";
                 publish_report(&report);
             }
-            esp_deep_sleep_start();
+            finish_cycle(false);
+            return;
         }
         initialized = true;
         suspended = true;
@@ -211,6 +266,10 @@ void app_main(void)
 
     const volatile uint32_t *heartbeat = &ulp_heartbeat;
     consecutive_traps = trap ? consecutive_traps + 1 : 0;
+    if (manual && !suspended && !trap && *heartbeat == last_heartbeat) {
+        // A press can follow sleep entry before the next ULP sample.
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
     bool stalled = !suspended && !trap && *heartbeat == last_heartbeat;
     if (trap || stalled) {
         if (trap) {
@@ -222,6 +281,9 @@ void app_main(void)
     }
     if (suspended || trap || stalled) {
         suspended = !recover(!suspended);
+        if (!suspended) {
+            ulp_start_time = time(NULL);
+        }
         report.recovery = suspended ? "FAILED" : "RECOVERED";
         if (!suspended && !trap && !stalled && !timer) {
             report.recovery = "STARTED";
@@ -234,6 +296,7 @@ void app_main(void)
         saved = snapshot();
         last_heartbeat = *heartbeat;
         report.heartbeat = last_heartbeat;
+        report.ulp_uptime_s = now >= ulp_start_time ? now - ulp_start_time : 0;
         report.gpio = ulp_raw_level;
     }
 
@@ -256,6 +319,5 @@ void app_main(void)
         restart_guard = RESTART_PENDING;
         esp_restart();
     }
-    diagnostics.active_ms = esp_timer_get_time() / 1000;
-    esp_deep_sleep_start();
+    finish_cycle(false);
 }
