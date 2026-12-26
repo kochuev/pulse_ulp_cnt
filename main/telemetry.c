@@ -1,7 +1,9 @@
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_event.h"
@@ -10,6 +12,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 #include "mqtt_client.h"
 #include "battery.h"
 #include "telemetry.h"
@@ -41,6 +44,11 @@ static const char discovery[] =
     DIAGNOSTIC("traps", "ULP Trap Count", "")
     DIAGNOSTIC("failures", "ULP Recovery Failures", "")
     DIAGNOSTIC("recovery", "ULP Recovery", "")
+    DIAGNOSTIC("regressions", "ULP Counter Regression Count", INCREASING)
+    DIAGNOSTIC("invalid_states", "ULP Invalid State Count", INCREASING)
+    DIAGNOSTIC("last_recovery", "Last Recovery Reason", "")
+    DIAGNOSTIC("awake_watchdogs", "Awake Watchdog Count", INCREASING)
+    DIAGNOSTIC("firmware", "Firmware Version", "")
     DIAGNOSTIC("wake", "Wakeup Cause", "")
     DIAGNOSTIC("reset", "Reset Reason", "")
     DIAGNOSTIC("gpio", "GPIO Level", "")
@@ -67,6 +75,7 @@ enum {
     STA_STARTED = BIT4, STA_STOPPED = BIT5, STOP_REQUESTED = BIT6,
 };
 static EventGroupHandle_t events;
+static atomic_bool restarting;
 static uint8_t disconnect_reason;
 static int8_t rssi;
 static uint32_t wifi_ms;
@@ -81,7 +90,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (id == WIFI_EVENT_STA_START) {
         xEventGroupSetBits(events, STA_STARTED);
     } else if (id == WIFI_EVENT_STA_STOP) {
-        if (!(xEventGroupGetBits(events) & STOP_REQUESTED)) {
+        if (!atomic_load(&restarting) && !(xEventGroupGetBits(events) & STOP_REQUESTED)) {
             ESP_LOGW(TAG, "Wi-Fi station stopped unexpectedly");
         }
         xEventGroupSetBits(events, STA_STOPPED);
@@ -91,11 +100,37 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
+static void mark_restart(void)
+{
+    atomic_store(&restarting, true);
+}
+
+void init_restart_guard(void)
+{
+    ESP_ERROR_CHECK(esp_register_shutdown_handler(mark_restart));
+}
+
 static void wifi_shutdown(void)
 {
-    // Registered after the default Wi-Fi handler, so this runs before its esp_wifi_stop().
-    xEventGroupSetBits(events, STOP_REQUESTED | STA_STOPPED);
+    // Runs before the default netif shutdown handler, which can wake the reporter.
+    mark_restart();
     ESP_LOGW(TAG, "System restart requested during Wi-Fi reporting");
+}
+
+void yield_to_restart(void)
+{
+    // Only the reporting task parks here, never the task executing esp_restart().
+    while (atomic_load(&restarting)) {
+        vTaskSuspend(NULL);
+    }
+}
+
+static EventBits_t wait_for_report_events(EventBits_t mask, TickType_t timeout)
+{
+    yield_to_restart();
+    EventBits_t bits = xEventGroupWaitBits(events, mask | STA_STOPPED, pdFALSE, pdFALSE, timeout);
+    yield_to_restart();
+    return bits;
 }
 
 static void record_disconnect(void)
@@ -132,8 +167,7 @@ static esp_err_t configure_station(bool cached)
 
 static esp_err_t connect_wifi(int64_t deadline)
 {
-    EventBits_t bits = xEventGroupWaitBits(events, STA_STARTED | STA_STOPPED, pdFALSE, pdFALSE,
-                                          wifi_wait(deadline, 10000));
+    EventBits_t bits = wait_for_report_events(STA_STARTED, wifi_wait(deadline, 10000));
     if (bits & STA_STOPPED) {
         return ESP_ERR_WIFI_STOP_STATE;
     }
@@ -144,6 +178,7 @@ static esp_err_t connect_wifi(int64_t deadline)
     bool cached = channel != 0;
     esp_err_t err = ESP_ERR_TIMEOUT;
     for (int attempt = 1; attempt <= 3; ++attempt) {
+        yield_to_restart();
         if (xEventGroupGetBits(events) & STA_STOPPED) {
             return ESP_ERR_WIFI_STOP_STATE;
         }
@@ -166,8 +201,7 @@ static esp_err_t connect_wifi(int64_t deadline)
             ESP_LOGW(TAG, "Wi-Fi attempt %d: %s", attempt, esp_err_to_name(err));
             continue;
         }
-        bits = xEventGroupWaitBits(events, GOT_IP | DISCONNECTED | STA_STOPPED, pdFALSE, pdFALSE,
-                                   wifi_wait(deadline, cached ? 3000 : 7000));
+        bits = wait_for_report_events(GOT_IP | DISCONNECTED, wifi_wait(deadline, cached ? 3000 : 7000));
         if (bits & STA_STOPPED) {
             return ESP_ERR_WIFI_STOP_STATE;
         }
@@ -190,8 +224,7 @@ static esp_err_t connect_wifi(int64_t deadline)
         if (attempt < 3 && wifi_wait(deadline, 500)) {
             ESP_RETURN_ON_ERROR(esp_wifi_disconnect(), TAG, "Cancel Wi-Fi connection");
             // Drain the intentional disconnect before starting the next attempt.
-            bits = xEventGroupWaitBits(events, DISCONNECTED | STA_STOPPED, pdFALSE, pdFALSE,
-                                       wifi_wait(deadline, 500));
+            bits = wait_for_report_events(DISCONNECTED, wifi_wait(deadline, 500));
             if (bits & STA_STOPPED) {
                 return ESP_ERR_WIFI_STOP_STATE;
             }
@@ -222,7 +255,7 @@ static bool queue_message(esp_mqtt_client_handle_t client, const char *topic, co
 
 static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report)
 {
-    char payload[640];
+    char payload[768];
     const diagnostics_t *d = &report->diagnostics;
     if (send_discovery && !queue_message(client, CONFIG_TOPIC, discovery)) {
         return false;
@@ -249,6 +282,14 @@ static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report
     if (!queue_message(client, TOPIC("battery_voltage"), battery_valid ? payload : "None")) {
         return false;
     }
+    char version[sizeof(esp_app_get_description()->version) + 1];
+    memcpy(version, esp_app_get_description()->version, sizeof(version) - 1);
+    version[sizeof(version) - 1] = '\0';
+    for (char *p = version; *p; ++p) {
+        if (*p < ' ' || *p == '"' || *p == '\\') {
+            *p = '_';
+        }
+    }
     int len = snprintf(payload, sizeof(payload),
         "{\"heartbeat\":%" PRIu32 ",\"traps\":%" PRIu32 ",\"failures\":%" PRIu32
         ",\"nvs_errors\":%" PRIu32 ",\"wifi_ms\":%" PRIu32 ",\"active_ms\":%" PRIu32
@@ -256,10 +297,13 @@ static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report
         ",\"wakeups\":%" PRIu32 ",\"total_active_s\":%" PRIu32
         ",\"wifi_reason\":%u,\"wifi_failures\":%" PRIu32
         ",\"mqtt_failures\":%" PRIu32 ",\"consecutive_failures\":%" PRIu32
+        ",\"regressions\":%" PRIu32 ",\"invalid_states\":%" PRIu32 ",\"awake_watchdogs\":%" PRIu32
+        ",\"last_recovery\":\"%s\",\"firmware\":\"%s\""
         ",\"gpio\":\"%s\",\"wake\":\"%s\",\"reset\":\"%s\",\"recovery\":\"%s\"}",
         report->heartbeat, d->traps, d->failures, d->nvs_errors, wifi_ms, d->active_ms,
         report->uptime_s, report->ulp_uptime_s, report->wakeups, report->total_active_s,
         wifi_reason, report->wifi_failures, report->mqtt_failures, report->consecutive_failures,
+        d->regressions, d->invalid_states, d->awake_watchdogs, report->last_recovery, version,
         report->gpio == 0 ? "LOW" : report->gpio == 1 ? "HIGH" : "UNKNOWN",
         report->wake, report->reset, report->recovery);
     return len > 0 && (size_t)len < sizeof(payload) && queue_message(client, TOPIC("diagnostics"), payload);
@@ -302,6 +346,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 static esp_err_t send_mqtt(const report_t *report)
 {
+    yield_to_restart();
     if (xEventGroupGetBits(events) & STA_STOPPED) {
         return ESP_ERR_WIFI_STOP_STATE;
     }
@@ -322,8 +367,7 @@ static esp_err_t send_mqtt(const report_t *report)
         err = esp_mqtt_client_start(client);
     }
     if (err == ESP_OK) {
-        EventBits_t bits = xEventGroupWaitBits(events, SENT | FAILED | DISCONNECTED | STA_STOPPED, pdFALSE, pdFALSE,
-                                              pdMS_TO_TICKS(5000));
+        EventBits_t bits = wait_for_report_events(SENT | FAILED | DISCONNECTED, pdMS_TO_TICKS(5000));
         if (!(bits & SENT)) {
             if (bits & STA_STOPPED) {
                 err = ESP_ERR_WIFI_STOP_STATE;
@@ -351,6 +395,8 @@ static esp_err_t start_wifi(void)
     if (!esp_netif_create_default_wifi_sta()) {
         return ESP_ERR_NO_MEM;
     }
+    ESP_RETURN_ON_ERROR(esp_register_shutdown_handler(wifi_shutdown), TAG, "Wi-Fi restart guard");
+    yield_to_restart();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "Wi-Fi initialization");
     ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi storage");
@@ -371,10 +417,6 @@ report_result_t publish_report(const report_t *report)
     report_result_t failure = REPORT_WIFI_FAILED;
     esp_err_t err = events ? start_wifi() : ESP_ERR_NO_MEM;
     if (err == ESP_OK) {
-        esp_err_t hook = esp_register_shutdown_handler(wifi_shutdown);
-        if (hook != ESP_OK) {
-            ESP_LOGW(TAG, "Cannot monitor system restart: %s", esp_err_to_name(hook));
-        }
         err = connect_wifi(start + 10000000);
         if (err == ESP_OK) {
             wifi_ms = (esp_timer_get_time() - start) / 1000;
@@ -383,14 +425,14 @@ report_result_t publish_report(const report_t *report)
                 failure = REPORT_MQTT_FAILED;
             }
         }
+        yield_to_restart();
         if (err != ESP_ERR_WIFI_STOP_STATE && err != ESP_ERR_WIFI_NOT_STARTED &&
             !(xEventGroupSetBits(events, STOP_REQUESTED) & STA_STOPPED)) {
             ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
         }
-        if (hook == ESP_OK) {
-            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_unregister_shutdown_handler(wifi_shutdown));
-        }
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_unregister_shutdown_handler(wifi_shutdown));
     }
+    yield_to_restart();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s report failed: %s", failure == REPORT_WIFI_FAILED ? "Wi-Fi" : "MQTT",
                  esp_err_to_name(err));
