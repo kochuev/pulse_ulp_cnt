@@ -62,7 +62,10 @@ The original `storage/pulse_count` is imported if no new reading exists. The
 legacy key is not updated; older firmware would restore a stale value after a
 downgrade. After a software or awake-watchdog reset the CPU checks the retained
 ULP slot against NVS before reloading the ULP. A valid, non-regressing reading
-preserves pulses captured during reporting. Power loss or loss of RTC memory
+preserves pulses captured during reporting. Before reloading the ULP, the CPU
+also saves a checked reading outside the memory cleared by the loader. A reset
+during reload can use that reading if it is valid and not behind NVS.
+Power loss or loss of RTC memory
 can still lose pulses since the last checkpoint.
 
 Only a missing reading and missing legacy key start the count at zero. An
@@ -74,7 +77,10 @@ The ULP checks its GPIO state before indexing a count slot. Each slot has an
 integrity word written before publishing the new stable level. The selector
 uses distinct 32-bit patterns for low, high and unknown, so a single flipped
 bit cannot select another valid slot. An invalid selector or slot latches a
-fault and signals the CPU once. The CPU checks for fresh heartbeat progress
+fault and signals the CPU once. During recovery the CPU can correct a single
+flipped bit in the low or high selector. It accepts the selected count only
+if its integrity check passes and the count has not regressed.
+The CPU checks for fresh heartbeat progress
 over 80 ms on wake and again after reporting, before sleep. A button release
 without a report needs only the wake check. Faults found after reporting are
 handled before sleep and appear in the next successful report. The CPU also
@@ -91,7 +97,8 @@ The application arms the RTC hardware watchdog for 30 seconds at startup and
 disables it just before deep sleep. If the CPU gets stuck (including in MQTT
 shutdown), the watchdog resets the digital core without resetting the RTC.
 The next boot restores counting and defers automatic radio use for 60 seconds
-to avoid a tight reset loop. The limit is measured from application startup,
+to avoid a tight reset loop. A software restart during recovery preserves the
+remaining cooldown. The limit is measured from application startup,
 not from power-on, and depends on the RTC clock.
 
 ## Reporting and diagnostics

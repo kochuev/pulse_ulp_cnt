@@ -42,7 +42,7 @@ static uint64_t timer_us;
 static int cause, reset, loads, writes, read_error, commit_error;
 static bool stopped, reset_done, broken, has_reading;
 static bool watchdog_armed, interrupt_report, fail_final_read, brief_progress;
-static bool stall_until_reload, fault_during_report;
+static bool stall_until_reload, fault_during_report, reset_in_load;
 static uint64_t stored;
 static jmp_buf exit_point;
 static report_t last;
@@ -59,6 +59,10 @@ static int load(void)
     counts[0] = counts[1] = counts[2] = 0;
     memset((void *)checks, 0, sizeof(checks));
     state_fault = 0;
+    if (reset_in_load) {
+        reset_in_load = false;
+        longjmp(exit_point, 4);
+    }
     return ESP_OK;
 }
 
@@ -256,6 +260,30 @@ int main(int argc, char **argv)
             assert(wake(REBOOT) == 1 && last.diagnostics.awake_watchdogs == 0);
         }
         assert(last.count == 101168 && last.checkpointed);
+    } else if (!strcmp(scenario, "watchdog_restart")) {
+        interrupt_report = true;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 3);
+        broken = true;
+        assert(wake(WATCHDOG) == 2 && reports == 2);
+        clock_s += 7;
+        broken = false;
+        assert(wake(REBOOT) == 1 && reports == 2 && timer_us == 53000000);
+        clock_s += 53;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && reports == 3 && last.count == 101168);
+    } else if (!strcmp(scenario, "reload_reset") || !strcmp(scenario, "bad_backup")) {
+        for (int i = 0; i < 5; ++i) {
+            samples(false, 5);
+            samples(true, 5);
+        }
+        stall_until_reload = reset_in_load = true;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 4 && (uint32_t)stored == 101167);
+        bool corrupt = !strcmp(scenario, "bad_backup");
+        if (corrupt) {
+            recovery_reading.count ^= 1;
+        }
+        assert(wake(REBOOT) == 1 && last.checkpointed);
+        assert(last.count == (corrupt ? 101167 : 101172) && (uint32_t)stored == last.count);
+        assert(last.diagnostics.invalid_states == (unsigned)corrupt);
     } else if (!strcmp(scenario, "report_fault")) {
         fault_during_report = true;
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
@@ -265,14 +293,29 @@ int main(int argc, char **argv)
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == 101169);
         assert(!strcmp(last.last_recovery, "INVALID_STATE"));
     } else if (!strcmp(scenario, "selector")) {
-        samples(false, 5);
-        samples(true, 5);
-        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == 101168);
+        for (int i = 0; i < 5; ++i) {
+            samples(false, 5);
+            samples(true, 5);
+        }
+        assert((uint32_t)stored == 101167);
+        int before = wakes;
         stable_level ^= 1;
         samples(false, 5);
-        assert(state_fault && wakes == 1);
-        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101169);
+        assert(state_fault && wakes == before + 1);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101173);
         assert(last.diagnostics.invalid_states == 1 && !state_fault);
+        samples(true, 5);
+        samples(false, 5);
+        stable_level ^= 1U << 31;
+        samples(false, 1);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101174);
+        assert(last.diagnostics.invalid_states == 2 && !state_fault);
+    } else if (!strcmp(scenario, "selector_bad_count")) {
+        counts[1] = 999999;
+        stable_level ^= 1;
+        samples(true, 1);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && last.count == 101167);
+        assert(last.diagnostics.invalid_states == 1);
     } else if (!strcmp(scenario, "corrupt_raw")) {
         samples(false, 5);
         samples(true, 5);
