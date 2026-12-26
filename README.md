@@ -78,7 +78,10 @@ The ULP checks its GPIO state before indexing a count slot. It writes three
 copies of the count and an integrity word before publishing the new stable
 level. The extra copies use 24 bytes of RTC memory. If the copies disagree,
 the CPU requires two identical values that also pass the integrity and
-regression checks. Otherwise it keeps the last trusted reading. The selector
+regression checks. Otherwise it keeps the last trusted reading. If the selector
+is intact and all three counts agree without regressing, the CPU can recover
+from a single flipped bit in the integrity word. It still records an invalid
+state and restarts the ULP to rebuild the integrity word. The selector
 uses distinct 32-bit patterns for low, high and unknown, so a single flipped
 bit cannot select another valid slot. An invalid selector or slot latches a
 fault and signals the CPU once. During recovery the CPU can correct a single

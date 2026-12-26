@@ -383,6 +383,24 @@ int main(int argc, char **argv)
             assert(last.diagnostics.invalid_states == copy + 1 && !state_fault);
             clock_s += 60;
         }
+    } else if (!strcmp(scenario, "check_bit") || !strcmp(scenario, "check_multiple") ||
+               !strcmp(scenario, "check_and_count")) {
+        for (int i = 0; i < 2; ++i) {
+            samples(false, 5);
+            samples(true, 5);
+        }
+        checks[1] ^= !strcmp(scenario, "check_multiple") ? 3U : 1U;
+        if (!strcmp(scenario, "check_and_count")) {
+            counts[1 + SLOT_COUNT] ^= 1U;
+        }
+        samples(true, 1);
+        assert(state_fault && wake(ESP_SLEEP_WAKEUP_ULP) == 1);
+        uint32_t expected = !strcmp(scenario, "check_bit") ? 101169 : 101167;
+        assert(last.count == expected && (uint32_t)stored == expected);
+        assert(last.diagnostics.invalid_states == 1 && !state_fault);
+        assert(checks[1] == count_check(expected, 1));
+        samples(false, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && last.count == expected + 1);
     } else if (!strcmp(scenario, "no_majority")) {
         samples(false, 5);
         samples(true, 5);
