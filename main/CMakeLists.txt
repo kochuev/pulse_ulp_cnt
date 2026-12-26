@@ -1,7 +1,7 @@
 idf_component_register(
-    SRCS "pulse_cnt_main.c" "battery.c"
+    SRCS "pulse_cnt_main.c" "battery.c" "telemetry.c"
     INCLUDE_DIRS ""
-    REQUIRES soc nvs_flash ulp esp_vfs_console esp_driver_gpio esp_event esp_wifi mqtt
+    REQUIRES soc nvs_flash ulp esp_adc esp_timer esp_event esp_wifi mqtt
 )
 
 #

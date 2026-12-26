@@ -1,4 +1,6 @@
 #pragma once
 
 #define ULP_SLEEP_US 20000U
-#define GPIO_SETTLE_MS 5U
+#define GPIO_SETTLE_US 500U
+#define STABLE_SAMPLES 3U
+#define LEVEL_UNKNOWN 2U

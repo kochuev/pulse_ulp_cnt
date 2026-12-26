@@ -1,101 +1,97 @@
+# ESP32-S2 ULP gas meter
 
-| Supported Targets | ESP32 | ESP32-S2 | ESP32-S3 |
-| ----------------- | ----- | -------- | -------- |
+The ULP RISC-V coprocessor counts pulses while the main CPU sleeps. The CPU
+periodically checkpoints the reading and publishes retained MQTT sensor states
+and Home Assistant device discovery. The target is ESP32-S2 with ESP-IDF 5.5.1.
 
-# ULP Pulse Counting Project
+## Wiring and sampling
 
-This project demonstrates ultra-low-power pulse counting using the ULP FSM coprocessor on ESP32-family chips. It counts pulses on a GPIO while the main CPU is running or in deep sleep, and saves results to NVS.
+- Connect a passive, normally open reed switch between GPIO21 and GND.
+- Battery measurement uses ADC1 channel 8 and assumes a 1:2 voltage divider
+  and a LiFePO4 cell. The percentage is an estimate, not a charge measurement.
+- Optional ULP debug output uses GPIO15 for the LED and GPIO5 for UART TX.
 
-## Features
-- ULP RISC-V pulse counting on GPIO21. A falling edge counts immediately.
-  After either edge, the ULP ignores changes for about two seconds (80 sampling
-  intervals of 20 ms sleep plus 5 ms input settling). It sleeps between samples
-  and checks the wakeup threshold at the end of the falling-edge debounce window.
-- Deep sleep and wakeup on pulse threshold
-- NVS storage of pulse count
-- Battery voltage monitoring
-- Fast bootloader wakeup
-- GPIO event simulation
+The ULP enables the internal pull-up, waits 500 us, reads GPIO21, disables the
+pull-up and sleeps for 20 ms. RTC peripherals use `ESP_PD_OPTION_AUTO`.
+Three consecutive matching samples confirm a change. A confirmed HIGH to LOW
+transition counts once; a confirmed HIGH rearms the input. On first use, the
+initial stable level establishes a baseline without counting a closed switch.
 
-## Hardware Requirements
-- ESP32, ESP32-S2, or ESP32-S3 development board
-- Active-low input from a switch or pulse generator on GPIO21
+Allow at least three sampling intervals (nominally 62 ms plus execution overhead)
+for **each** open and closed phase. The time between pulses does not determine
+the closure width. Verify the shortest closure and cable settling time on your
+meter before relying on these settings. Timing is in `main/ulp/timing.h`.
 
-## Source Overview
-- `main/pulse_cnt_main.c`: Main application logic
-- `main/battery.c`: Battery monitoring
-- `main/ulp/`: ULP assembly source files
-- `pytest_ulp_fsm.py`: Automated hardware tests
+## Build and configure
 
-## Configuration
+With the ESP-IDF environment activated:
 
-Project configuration is managed using ESP-IDF's `menuconfig` utility. You can set options such as ULP wakeup period, GPIO pin selection, battery thresholds, bootloader behavior, and network settings.
-
-Wi-Fi SSID/password and MQTT broker details must also be configured via `menuconfig` under the relevant networking and MQTT sections. This ensures your device can connect to your network and publish pulse data.
-
-To configure:
-1. Run:
-	```
-	idf.py menuconfig
-	```
-2. Navigate through the menu to adjust:
-	- ULP wakeup period
-	- GPIO pin for pulse input
-	- Battery voltage threshold
-	- Bootloader options (e.g., skip validation in deep sleep)
-3. Save and exit. Your settings will be stored in `sdkconfig`.
-
-You can also edit `sdkconfig.defaults` for default values.
-
----
-## Build & Flash
-1. Install ESP-IDF and set up your environment
-2. Build the project:
-	```
-	idf.py build
-	```
-3. Flash to your device:
-	```
-	idf.py -p <PORT> flash
-	```
-
-## Running the Project
-1. Connect your board to your computer
-2. Open serial monitor:
-	```
-	idf.py -p <PORT> monitor
-	```
-3. Pull GPIO21 low and release it, allowing over two seconds at each level.
-4. Observe pulse counting, deep sleep, and wakeup events in the serial output
-
-## Example Output
-```
-Not ULP wakeup, initializing ULP
-Entering deep sleep
-
-ULP wakeup, saving pulse count
-Read pulse count from NVS:   384
-Pulse count from ULP:     5
-Wrote updated pulse count to NVS:   389
-Entering deep sleep
-... (repeats)
+```sh
+idf.py set-target esp32s2  # new checkout only; regenerates sdkconfig
+idf.py menuconfig
+idf.py build
+idf.py -p PORT flash monitor
 ```
 
-## Testing
-Automated hardware tests are provided in `pytest_ulp_fsm.py` using the `pytest-embedded` framework.
+In **Project Configuration**, set Wi-Fi and broker credentials, the MQTT URI,
+report interval and pulse threshold. Defaults are **900 seconds** and **10
+pulses**. Existing `sdkconfig` values take precedence; set the interval to 900
+manually on upgrades. Do not erase NVS during an upgrade.
 
-### To run tests:
-1. Install dependencies:
-	```
-	pip install pytest pytest-embedded pytest-embedded-idf
-	```
-2. Connect your device and ensure firmware is flashed
-3. Run:
-	```
-	pytest pytest_ulp_fsm.py
-	```
+## Persistence and recovery
 
-## Power Consumption
-With default configuration (20ms ULP wakeup period), average current in deep sleep on ESP32 is ~16uA.
+The count and last stable level are stored together in NVS (`storage/reading`).
+The original `storage/pulse_count` is imported if no new reading exists. The
+legacy key is not updated; older firmware would restore a stale value after a
+downgrade. Power loss can still lose pulses since the last checkpoint.
 
-![CurrentConsumption](image/ulp_power_graph.png)
+Only a missing reading and missing legacy key start the count at zero. An
+unreadable initial checkpoint prevents startup until a later timer retry. A
+failed checkpoint during operation leaves counting active but suppresses the
+new MQTT pulse total. Unchanged readings do not require a flash write.
+
+On a ULP trap wake or a heartbeat unchanged across sleep, the CPU stops the
+timer, resets the ULP and reloads it with the live count and confirmed level.
+Partial debounce samples are discarded. Each of up to three attempts requires
+at least two completed samples in 150 ms. After failure the CPU attempts to
+report the fault and may restart once if the checkpoint succeeded. A persistent
+failure or three consecutive trap wakes suspend counting until the timer retries.
+Pulses during downtime cannot be reconstructed.
+
+## Reporting and diagnostics
+
+The CPU samples the battery before enabling Wi-Fi. It tries the cached AP
+channel and BSSID first, then falls back to normal scanning. Failed reports
+defer radio use for 1, 2, 4, 8, 16 or 32 minutes, until the next eligible wake.
+This does not delay ULP sampling or the periodic checkpoint.
+
+MQTT discovery is retained at `homeassistant/device/esp32s2_gas_meter/config`
+and refreshed on startup and approximately daily. All publications require
+QoS 1 acknowledgments. Existing pulse, battery, voltage, RSSI and hang-count
+IDs are retained. Uncalibrated battery readings are reported as unknown.
+
+`gas-meter/esp32s2_gas_meter_diagnostics/state` contains heartbeat, trap count,
+failed recovery count, recovery result, wakeup cause, reset reason, last sampled
+GPIO level, Wi-Fi connection time, previous awake duration and NVS error count.
+Hang count tracks silent stalls separately from traps. Diagnostic counters
+survive deep sleep but are not lifetime totals. GPIO is a snapshot, not an
+edge history. Active time excludes bootloader time and the final sleep transition.
+
+## Validation
+
+Run `python3 tests/test_firmware.py` with a host C compiler. The simulator
+executes the production sampling and wakeup code with hardware calls stubbed.
+
+Before deployment, use a spare board and a controlled switch or pulse source:
+
+1. Verify short glitches are rejected, a held switch counts once, and ten
+   closures at two-second intervals produce ten counts and a threshold wake.
+   Repeat with the shortest measured closure and the actual cable.
+2. Power-cycle after checkpointing a closed switch. Confirm no duplicate count.
+   On a test build, stop the ULP timer and separately trigger a ULP exception;
+   verify the corresponding diagnostics and resumed counting.
+3. Disconnect the AP and broker separately. Verify bounded awake time, recovery
+   on reconnection, and that the retained total matches the saved reading.
+4. Measure supply current with USB disconnected for open and closed contacts,
+   including complete reporting cycles and failed connections. Compare charge
+   per cycle rather than extrapolating battery life from sleep current alone.
