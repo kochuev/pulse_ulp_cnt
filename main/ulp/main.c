@@ -11,6 +11,7 @@
 #include "ulp_riscv_utils.h"
 #include "soc/rtc_cntl_reg.h"
 #include "sdkconfig.h"
+#include "timing.h"
 
 #if CONFIG_ULP_DEBUG_ENABLED
 #include "ulp_riscv_print.h"
@@ -23,7 +24,11 @@
 #define PULSE_GPIO      GPIO_NUM_21
 #define LED_GPIO        GPIO_NUM_15
 #define UART_TXD_GPIO   GPIO_NUM_5
-#define DEBOUNCE_MS     2000  // 2s debounce
+#define DEBOUNCE_US     2000000U
+#define SAMPLE_US       (ULP_SLEEP_US + GPIO_SETTLE_MS * 1000U)
+#define DEBOUNCE_SAMPLES ((DEBOUNCE_US + SAMPLE_US - 1U) / SAMPLE_US)
+
+static uint32_t debounce_remaining;
 
 //--------------------------------------------------
 // Shared variables (visible to main CPU)
@@ -81,35 +86,33 @@ int main(void)
     ulp_riscv_gpio_pullup(PULSE_GPIO);
     ulp_riscv_gpio_pulldown_disable(PULSE_GPIO);
 
-    ulp_riscv_delay_cycles(5 * ULP_RISCV_CYCLES_PER_MS);
+    ulp_riscv_delay_cycles(GPIO_SETTLE_MS * ULP_RISCV_CYCLES_PER_MS);
 
     bool level = ulp_riscv_gpio_get_level(PULSE_GPIO);
 
-    if (!level && last_gpio_level) {
-        // Falling edge detected
-        pulse_count++;
-        last_gpio_level = level;
-
-        ulp_debug_led_on();
-        ulp_debug_print_pulse(pulse_count);
-
-        // Debounce delay
-        ulp_riscv_delay_cycles(DEBOUNCE_MS * ULP_RISCV_CYCLES_PER_MS);
-        ulp_debug_led_off();
-
-        // Wake main CPU every CONFIG_ULP_WAKEUP_PULSE_COUNT pulses
-        if ((pulse_count % CONFIG_ULP_WAKEUP_PULSE_COUNT) == 0) {
+    // Ignore bounce on both edges without keeping the ULP awake.
+    if (debounce_remaining != 0) {
+        if (--debounce_remaining != 0) {
+            return 0;
+        }
+        if (!last_gpio_level && pulse_count % CONFIG_ULP_WAKEUP_PULSE_COUNT == 0) {
             #if CONFIG_ULP_DEBUG_ENABLED
             ulp_riscv_print_str("Waking main CPU\n");
             #endif
             ulp_riscv_wakeup_main_processor();
         }
-    } 
-    else if (level && !last_gpio_level) {
-        // Rising edge detected
-        last_gpio_level = level;
-        ulp_riscv_delay_cycles(DEBOUNCE_MS * ULP_RISCV_CYCLES_PER_MS);
     }
 
-    return 0; // never reached
+    if (level != last_gpio_level) {
+        last_gpio_level = level;
+        debounce_remaining = DEBOUNCE_SAMPLES;
+        if (!level) {
+            pulse_count++;
+            ulp_debug_led_on();
+            ulp_debug_print_pulse(pulse_count);
+            ulp_debug_led_off();
+        }
+    }
+
+    return 0;
 }

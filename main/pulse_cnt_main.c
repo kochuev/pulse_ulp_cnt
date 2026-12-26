@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 #include "ulp_riscv.h"
 #include "ulp_main.h"
+#include "ulp/timing.h"
 #include "driver/rtc_io.h"
 #include "driver/gpio.h"
 
@@ -288,7 +289,7 @@ static void init_ulp_program(uint32_t pulse_count)
     ulp_pulse_count = pulse_count;
     ESP_LOGI(TAG, "ULP-RISC-V pulse count set: %d", ulp_pulse_count);
 
-    ulp_set_wakeup_period(0, 20000);
+    ulp_set_wakeup_period(0, ULP_SLEEP_US);
 
     /* Start the program */
     err = ulp_riscv_run();
