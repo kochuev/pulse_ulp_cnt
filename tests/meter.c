@@ -167,6 +167,8 @@ report_result_t publish_report(const report_t *report)
     }
     return network;
 }
+#include "../main/reading_store.c"
+#include "../main/ulp_control.c"
 #include "../main/pulse_cnt_main.c"
 
 static int wake(int reason)
@@ -362,8 +364,7 @@ int main(int argc, char **argv)
         assert(last.checkpointed && (uint32_t)stored == 101168);
     } else if (!strcmp(scenario, "regression")) {
         uint32_t slot = decode_slot(stable_level);
-        write_count(counts, slot, 1);
-        checks[slot] = count_check(1, slot);
+        publish_reading(counts, checks, &stable_level, (reading_t){1, slot});
         samples(true, 4);
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
         assert(last.diagnostics.regressions == 1 && !strcmp(last.last_recovery, "COUNTER_REGRESSION"));

@@ -11,6 +11,7 @@
 #include "ulp_riscv_utils.h"
 #include "soc/rtc_cntl_reg.h"
 #include "sdkconfig.h"
+#include "count_slots.h"
 #include "timing.h"
 
 #if CONFIG_ULP_DEBUG_ENABLED
@@ -28,8 +29,7 @@
 //--------------------------------------------------
 // Shared variables (visible to main CPU)
 //--------------------------------------------------
-// Publish the count first, then switch slots so a trap cannot split an edge.
-volatile uint32_t counts[3 * SLOT_COUNT];
+volatile uint32_t counts[COUNT_COPIES * SLOT_COUNT];
 volatile uint32_t checks[SLOT_COUNT];
 volatile uint32_t state_fault;
 volatile uint32_t stable_level = SLOT_UNKNOWN;
@@ -77,9 +77,11 @@ static void ulp_debug_print_pulse(uint32_t count)
 //--------------------------------------------------
 int main(void)
 {
+    // Signal a bad reading only once. The main CPU will choose a safe count.
     if (state_fault) {
         return 0;
     }
+    // Check the selector before using it as an array index.
     uint32_t previous = decode_slot(stable_level);
     uint32_t previous_count = previous < SLOT_COUNT ? counts[previous] : 0;
     if (previous >= SLOT_COUNT || raw_level > LEVEL_UNKNOWN ||
@@ -92,7 +94,7 @@ int main(void)
     }
     ulp_debug_init();
 
-    // Configure pulse input
+    // Leave the pull-up off between samples to save power when the switch is closed.
     ulp_riscv_gpio_init(PULSE_GPIO);
     ulp_riscv_gpio_input_enable(PULSE_GPIO);
     ulp_riscv_gpio_pullup(PULSE_GPIO);
@@ -102,22 +104,23 @@ int main(void)
     uint32_t level = ulp_riscv_gpio_get_level(PULSE_GPIO);
     ulp_riscv_gpio_pullup_disable(PULSE_GPIO);
 
+    // A bounce starts the run of matching samples over.
     if (raw_level != level) {
         raw_level = level;
         consecutive = 0;
     }
     bool wake = false;
     if (level != previous && ++consecutive >= STABLE_SAMPLES) {
+        // A closed switch at first boot is a baseline, not a new pulse.
         bool falling = previous == 1 && level == 0;
         uint32_t count = previous_count + falling;
+        // Never let a full counter wrap to zero and look like a new meter.
         if (falling && !count) {
             state_fault = 1;
             ulp_riscv_wakeup_main_processor();
             return 0;
         }
-        write_count(counts, level, count);
-        checks[level] = count_check(count, level);
-        stable_level = encode_slot(level);
+        publish_reading(counts, checks, &stable_level, (reading_t){count, level});
         if (falling) {
             ulp_debug_led_on();
             ulp_debug_print_pulse(count);
@@ -125,6 +128,7 @@ int main(void)
             wake = count % CONFIG_ULP_WAKEUP_PULSE_COUNT == 0;
         }
     }
+    // Even with no gas flow, each completed sample proves the ULP is running.
     heartbeat++;
     if (wake) {
         ulp_riscv_wakeup_main_processor();
