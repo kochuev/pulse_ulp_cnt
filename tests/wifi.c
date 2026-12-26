@@ -13,6 +13,7 @@ enum { WIFI_EVENT, IP_EVENT, WIFI_EVENT_STA_START, WIFI_EVENT_STA_STOP, WIFI_EVE
        IP_EVENT_STA_GOT_IP, ESP_EVENT_ANY_ID, WIFI_AUTH_WPA2_PSK };
 enum { BIT0 = 1, BIT1 = 2, BIT2 = 4, BIT3 = 8, BIT4 = 16, BIT5 = 32, BIT6 = 64 };
 static int flags, attempts, configs, starts, stops, mqtt_starts;
+static int64_t elapsed_ms;
 static bool ap_locked;
 static const char *scenario;
 static void (*shutdown_hook)(void);
@@ -81,7 +82,7 @@ static int clear_bits(int mask)
 #define ESP_RETURN_ON_ERROR(call, ...) do { int rc = (call); if (rc) return rc; } while (0)
 #define ESP_ERROR_CHECK_WITHOUT_ABORT(call) assert((call) == ESP_OK)
 #define ESP_ERROR_CHECK(call) assert((call) == ESP_OK)
-#define esp_timer_get_time() 0
+#define esp_timer_get_time() (elapsed_ms * 1000)
 #define pdMS_TO_TICKS(ms) (ms)
 #define vTaskSuspend(task) suspend_reporter()
 #define xEventGroupCreate() 1
@@ -98,13 +99,14 @@ static int clear_bits(int mask)
 #define CONFIG_PROJECT_WIFI_SSID "test"
 #define CONFIG_PROJECT_WIFI_PASS "test"
 typedef int wifi_init_config_t;
+enum { WIFI_FAST_SCAN, WIFI_ALL_CHANNEL_SCAN, WIFI_CONNECT_AP_BY_SIGNAL };
 typedef struct { int reason; } wifi_event_sta_disconnected_t;
 typedef struct { int primary, rssi; uint8_t bssid[6]; } wifi_ap_record_t;
 typedef struct {
     struct {
         char ssid[32], password[64];
         struct { int authmode; } threshold;
-        int channel, bssid_set;
+        int channel, bssid_set, scan_method, sort_method;
         uint8_t bssid[6];
     } sta;
 } wifi_config_t;
@@ -112,7 +114,16 @@ typedef struct {
 #define esp_wifi_init(c) ((void)(c), ESP_OK)
 #define esp_wifi_set_storage(s) ESP_OK
 #define esp_wifi_set_mode(m) ESP_OK
-#define esp_wifi_set_config(i,c) (ap_locked = (c)->sta.bssid_set, configs++, ESP_OK)
+#define esp_wifi_set_config(i,c) set_config(c)
+static int set_config(const wifi_config_t *config)
+{
+    ap_locked = config->sta.bssid_set;
+    assert(config->sta.channel == (ap_locked ? 6 : 0));
+    assert(config->sta.scan_method == (ap_locked ? WIFI_FAST_SCAN : WIFI_ALL_CHANNEL_SCAN));
+    assert(config->sta.sort_method == WIFI_CONNECT_AP_BY_SIGNAL);
+    configs++;
+    return ESP_OK;
+}
 #define esp_wifi_start() start_wifi_driver()
 #define esp_wifi_connect() (assert((flags & STA_STARTED) && !(flags & STA_STOPPED)), attempts++, ESP_OK)
 #define esp_wifi_disconnect() ESP_OK
@@ -156,14 +167,23 @@ float lifepo4_voltage_to_percent(float v) { return 0; }
 static int wait_for(int mask, int timeout)
 {
     assert((mask & STA_STOPPED) && timeout > 0 && timeout <= 10000);
-    if (mask & STA_STARTED) {
+    if (mask == STA_STOPPED) {
+        assert(timeout <= 500);
+        elapsed_ms += timeout;
+    } else if (mask & STA_STARTED) {
         assert(!attempts);
+        elapsed_ms += 100;
         if (strcmp(scenario, "timeout")) {
             wifi_event(NULL, WIFI_EVENT, WIFI_EVENT_STA_START, NULL);
         }
     } else if (mask & GOT_IP) {
-        assert(ap_locked == (attempts == 1 && !strcmp(scenario, "cached")));
-        assert(timeout == (ap_locked ? 3000 : 7000));
+        assert(ap_locked == (attempts == 1 && (!strcmp(scenario, "cached") || !strcmp(scenario, "stale"))));
+        assert(timeout <= (ap_locked ? 3000 : 7000));
+        if (!strcmp(scenario, "outage") || (!strcmp(scenario, "stale") && attempts < 6)) {
+            elapsed_ms += timeout;
+            assert(elapsed_ms <= 60000);
+            return 0;
+        }
         if (!strcmp(scenario, "restart")) {
             request_restart();
             wifi_event_sta_disconnected_t event = {.reason = 8};
@@ -176,6 +196,8 @@ static int wait_for(int mask, int timeout)
         } else {
             wifi_event(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, NULL);
         }
+    } else if (mask == (DISCONNECTED | STA_STOPPED)) {
+        flags |= DISCONNECTED;
     } else if (!strcmp(scenario, "restart_mqtt")) {
         request_restart();
         flags |= SENT;
@@ -201,7 +223,7 @@ int main(int argc, char **argv)
         assert(queue_report(1, &report));
         return 0;
     }
-    bool cached = !strcmp(scenario, "cached");
+    bool cached = !strcmp(scenario, "cached") || !strcmp(scenario, "stale");
     channel = cached ? 6 : 0;
     init_restart_guard();
     if (setjmp(parked)) {
@@ -225,6 +247,12 @@ int main(int argc, char **argv)
     assert(!shutdown_hook);
     if (!strcmp(scenario, "hook_failure")) {
         assert(result == REPORT_WIFI_FAILED && !starts && !attempts);
+    } else if (!strcmp(scenario, "outage")) {
+        assert(result == REPORT_WIFI_FAILED && !mqtt_starts && stops == 1);
+        assert(elapsed_ms == 60000 && attempts == 8);
+    } else if (!strcmp(scenario, "stale")) {
+        assert(result == REPORT_OK && attempts == 6 && configs == 2 && mqtt_starts == 1);
+        assert(wifi_ms == 33100 && channel == 6);
     } else if (!strcmp(scenario, "timeout")) {
         assert(result == REPORT_WIFI_FAILED && !attempts && !mqtt_starts && stops == 1);
     } else if (!strcmp(scenario, "stop")) {

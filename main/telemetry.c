@@ -18,6 +18,7 @@
 #include "telemetry.h"
 
 #define TAG "GAS_METER"
+#define WIFI_BUDGET_US 60000000LL
 #define DEVICE "esp32s2_gas_meter"
 #define TOPIC(id) "gas-meter/" DEVICE "_" id "/state"
 #define CONFIG_TOPIC "homeassistant/device/" DEVICE "/config"
@@ -156,6 +157,8 @@ static esp_err_t configure_station(bool cached)
             .ssid = CONFIG_PROJECT_WIFI_SSID,
             .password = CONFIG_PROJECT_WIFI_PASS,
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            .scan_method = cached ? WIFI_FAST_SCAN : WIFI_ALL_CHANNEL_SCAN,
+            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
             .channel = cached ? channel : 0,
             .bssid_set = cached,
         },
@@ -179,9 +182,12 @@ static esp_err_t connect_wifi(int64_t deadline)
     // Try the last access point first. If it moved, use the remaining time
     // to scan all channels rather than retrying the same address.
     bool cached = channel != 0;
-    esp_err_t err = ESP_ERR_TIMEOUT;
-    for (int attempt = 1; attempt <= 3; ++attempt) {
+    for (int attempt = 1; ; ++attempt) {
         yield_to_restart();
+        if (attempt > 1 && !cached) {
+            // A failed scan can return immediately. Pause before scanning again.
+            wait_for_report_events(STA_STOPPED, wifi_wait(deadline, 500));
+        }
         if (xEventGroupGetBits(events) & STA_STOPPED) {
             return ESP_ERR_WIFI_STOP_STATE;
         }
@@ -195,7 +201,7 @@ static esp_err_t connect_wifi(int64_t deadline)
         if (xEventGroupClearBits(events, GOT_IP | DISCONNECTED) & STA_STOPPED) {
             return ESP_ERR_WIFI_STOP_STATE;
         }
-        err = esp_wifi_connect();
+        esp_err_t err = esp_wifi_connect();
         if (err == ESP_ERR_WIFI_STOP_STATE || err == ESP_ERR_WIFI_NOT_STARTED) {
             return err;
         }
@@ -219,12 +225,10 @@ static esp_err_t connect_wifi(int64_t deadline)
         channel = 0;
         if (bits & DISCONNECTED) {
             record_disconnect();
-            err = ESP_ERR_WIFI_NOT_CONNECT;
             continue;
         }
         ESP_LOGW(TAG, "Wi-Fi attempt %d (%s) timed out waiting for IP", attempt, cached ? "cached" : "scan");
-        err = ESP_ERR_TIMEOUT;
-        if (attempt < 3 && wifi_wait(deadline, 500)) {
+        if (wifi_wait(deadline, 500)) {
             ESP_RETURN_ON_ERROR(esp_wifi_disconnect(), TAG, "Cancel Wi-Fi connection");
             // Drain the intentional disconnect before starting the next attempt.
             bits = wait_for_report_events(DISCONNECTED, wifi_wait(deadline, 500));
@@ -233,7 +237,6 @@ static esp_err_t connect_wifi(int64_t deadline)
             }
         }
     }
-    return err;
 }
 
 // Only the MQTT event task touches the pending QoS 1 message IDs.
@@ -422,7 +425,7 @@ report_result_t publish_report(const report_t *report)
     report_result_t failure = REPORT_WIFI_FAILED;
     esp_err_t err = events ? start_wifi() : ESP_ERR_NO_MEM;
     if (err == ESP_OK) {
-        err = connect_wifi(start + 10000000);
+        err = connect_wifi(start + WIFI_BUDGET_US);
         if (err == ESP_OK) {
             wifi_ms = (esp_timer_get_time() - start) / 1000;
             err = send_mqtt(report);
