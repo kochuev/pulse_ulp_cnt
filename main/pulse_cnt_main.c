@@ -240,12 +240,13 @@ static bool recover(bool running)
     for (int attempt = 1; attempt <= 3; ++attempt) {
         esp_err_t err = start_ulp(saved);
         if (err == ESP_OK) {
+            // Sealed edges are recoverable even while startup is being verified.
+            live_marker = SESSION_MAGIC;
             vTaskDelay(pdMS_TO_TICKS(80));
             uint32_t first = *heartbeat;
             vTaskDelay(pdMS_TO_TICKS(80));
             fault_t fault = snapshot(&saved);
             if (first >= 2 && *heartbeat > first && fault == HEALTHY) {
-                live_marker = SESSION_MAGIC;
                 ulp_start_time = time(NULL);
                 ESP_LOGI(TAG, "ULP running on attempt %d", attempt);
                 return true;
@@ -327,8 +328,8 @@ static void finish_cycle(bool release_only)
     time_t now = time(NULL);
     if (!release_only) {
         timer_deadline = now + CONFIG_PROJECT_DEEP_SLEEP_INTERVAL_SEC;
-        // Keep regular checkpoints during long outages, without postponing the retry.
-        if (retry_after > now && retry_after < timer_deadline) {
+        // A pending retry that became due during this wake uses the one-second minimum.
+        if (retry_after != 0 && retry_after < timer_deadline) {
             timer_deadline = retry_after;
         }
     }
@@ -367,6 +368,9 @@ void app_main(void)
         last_fault = INVALID_STATE;
     }
     time_t now = time(NULL);
+    if (retry_after <= now) {
+        retry_after = 0;
+    }
     if (watchdog) {
         diagnostics.awake_watchdogs++;
         watchdog_until = now + 60;

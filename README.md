@@ -64,9 +64,10 @@ downgrade. After a software or awake-watchdog reset the CPU checks the retained
 ULP slot against NVS before reloading the ULP. A valid, non-regressing reading
 preserves pulses captured during reporting. Before reloading the ULP, the CPU
 also saves a checked reading outside the memory cleared by the loader. A reset
-during reload can use that reading if it is valid and not behind NVS.
-Power loss or loss of RTC memory
-can still lose pulses since the last checkpoint.
+during reload can use that reading if it is valid and not behind NVS. Once
+the ULP starts, validated pulses are recoverable even during the heartbeat
+checks. Power loss or loss of RTC memory can still lose pulses since the
+last checkpoint.
 
 Only a missing reading and missing legacy key start the count at zero. An
 unreadable initial checkpoint prevents startup until a later timer retry. A
@@ -120,8 +121,9 @@ transport errors and missing acknowledgments.
 
 Failed reports schedule timer retries after 1, 2, 4, 8, 16 and then 30 minutes
 until a report succeeds. Earlier timer or pulse wakes still checkpoint the
-reading without enabling the radio or postponing the retry. Success restores
-the regular interval.
+reading without enabling the radio or postponing the retry. If a deferred retry
+becomes due before sleep entry, the CPU schedules a one-second wake instead
+of waiting a full reporting interval. Success restores the regular interval.
 
 On boards with an active-low FLASH/BOOT button on GPIO0, press it during deep
 sleep to request an immediate report and refresh MQTT discovery, even during

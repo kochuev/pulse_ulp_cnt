@@ -43,6 +43,8 @@ static int cause, reset, loads, writes, read_error, commit_error;
 static bool stopped, reset_done, broken, has_reading;
 static bool watchdog_armed, interrupt_report, fail_final_read, brief_progress;
 static bool stall_until_reload, fault_during_report, reset_in_load;
+static bool reset_in_probe;
+static unsigned sleep_setup_seconds;
 static uint64_t stored;
 static jmp_buf exit_point;
 static report_t last;
@@ -85,13 +87,22 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define ESP_LOGW(...) ((void)0)
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
 #define esp_rom_delay_us(x) ((void)0)
-#define vTaskDelay(x) samples(pin, broken || stall_until_reload || (brief_progress && heartbeat) ? 0 : 3)
+static void simulate_delay(void)
+{
+    if (reset_in_probe && loads == 2) {
+        reset_in_probe = false;
+        samples(false, 3);
+        longjmp(exit_point, 5);
+    }
+    samples(pin, broken || stall_until_reload || (brief_progress && heartbeat) ? 0 : 3);
+}
+#define vTaskDelay(x) simulate_delay()
 #define esp_sleep_get_wakeup_causes() current_causes()
 #define esp_reset_reason() current_reset()
 #define esp_sleep_pd_config(a,b) ESP_OK
 #define esp_sleep_enable_timer_wakeup(t) (timer_us = (t), ESP_OK)
 #define GPIO_NUM_0 0
-#define rtc_gpio_init(pin) ESP_OK
+#define rtc_gpio_init(pin) (clock_s += sleep_setup_seconds, ESP_OK)
 #define rtc_gpio_set_direction(pin,mode) ESP_OK
 #define rtc_gpio_pulldown_dis(pin) ESP_OK
 #define rtc_gpio_pullup_en(pin) ESP_OK
@@ -260,6 +271,22 @@ int main(int argc, char **argv)
             assert(wake(REBOOT) == 1 && last.diagnostics.awake_watchdogs == 0);
         }
         assert(last.count == 101168 && last.checkpointed);
+    } else if (!strcmp(scenario, "probe_reset")) {
+        reset_in_probe = true;
+        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 5);
+        assert(counts[decode_slot(stable_level)] == 101168 && (uint32_t)stored == 101167);
+        pin = true; // The switch reopened before reboot; the edge cannot be replayed.
+        assert(wake(REBOOT) == 1 && last.count == 101168 && (uint32_t)stored == 101168);
+    } else if (!strcmp(scenario, "retry_boundary")) {
+        network = REPORT_WIFI_FAILED;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && timer_us == 60000000);
+        clock_s += 59;
+        sleep_setup_seconds = 1;
+        network = REPORT_OK;
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && reports == 2 && timer_us == 1000000);
+        sleep_setup_seconds = 0;
+        clock_s++;
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && reports == 3 && timer_us == 900000000);
     } else if (!strcmp(scenario, "watchdog_restart")) {
         interrupt_report = true;
         assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 3);
