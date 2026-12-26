@@ -2,7 +2,7 @@
 
 The ULP RISC-V coprocessor counts pulses while the main CPU sleeps. The CPU
 periodically checkpoints the reading and publishes retained MQTT sensor states
-and Home Assistant device discovery. The target is ESP32-S2 with ESP-IDF 5.5.1.
+and Home Assistant device discovery. The target is ESP32-S2 with ESP-IDF 6.1.
 
 ## Wiring and sampling
 
@@ -24,10 +24,12 @@ meter before relying on these settings. Timing is in `main/ulp/timing.h`.
 
 ## Build and configure
 
-With the ESP-IDF environment activated:
+Activate ESP-IDF 6.1 in a fresh terminal. Do not reuse the Python environment
+or `PYTHONPATH` from ESP-IDF 5.5. The first build needs network access to fetch
+`espressif/mqtt` through the IDF Component Manager using `dependencies.lock`.
+Fresh configurations target ESP32-S2 with 4 MB flash and `partitions.csv`.
 
 ```sh
-idf.py set-target esp32s2  # new checkout only; regenerates sdkconfig
 idf.py menuconfig
 idf.py build
 idf.py -p PORT flash monitor
@@ -36,7 +38,22 @@ idf.py -p PORT flash monitor
 In **Project Configuration**, set Wi-Fi and broker credentials, the MQTT URI,
 report interval and pulse threshold. Defaults are **900 seconds** and **10
 pulses**. Existing `sdkconfig` values take precedence; set the interval to 900
-manually on upgrades. Do not erase NVS during an upgrade.
+manually on upgrades.
+
+### Upgrading from ESP-IDF 5.5.1
+
+Back up `sdkconfig` privately and keep the previous firmware. From the project
+directory, use a separate build directory so CMake does not reuse the 5.5 cache:
+
+```sh
+idf.py -B build/idf61 menuconfig
+idf.py -B build/idf61 build
+```
+
+Check the target, flash size, custom partition table, console, reporting settings
+and network credentials before flashing. Do not run `set-target` on an existing
+configuration. If the device already uses this layout, update only the application
+with `idf.py -B build/idf61 -p PORT app-flash`. Do not erase NVS.
 
 ## Persistence and recovery
 

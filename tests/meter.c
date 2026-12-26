@@ -28,11 +28,11 @@ static void samples(bool high, unsigned n)
     }
 }
 
-typedef int esp_err_t, nvs_handle_t, esp_reset_reason_t, esp_sleep_wakeup_cause_t;
+typedef int esp_err_t, nvs_handle_t, esp_reset_reason_t;
 enum { ESP_OK, ESP_ERR_NVS_NOT_FOUND, ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT };
 enum { ESP_RST_POWERON, ESP_RST_SW, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT, ESP_RST_PANIC,
        ESP_RST_TASK_WDT, ESP_RST_INT_WDT, ESP_RST_WDT };
-enum { BOOT, ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_ULP, ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG, REBOOT };
+enum { BOOT, ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_ULP, ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG, REBOOT, TIMER_AND_TRAP };
 static int cause, reset, loads, writes, read_error, commit_error;
 static bool stopped, reset_done, broken, has_reading;
 static uint64_t stored;
@@ -68,7 +68,7 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define ESP_ERROR_CHECK(x) assert((x) == ESP_OK)
 #define esp_rom_delay_us(x) ((void)0)
 #define vTaskDelay(x) samples(pin, broken ? 0 : 6)
-#define esp_sleep_get_wakeup_cause() current_cause()
+#define esp_sleep_get_wakeup_causes() current_causes()
 #define esp_reset_reason() current_reset()
 #define esp_sleep_pd_config(a,b) ESP_OK
 #define esp_sleep_enable_timer_wakeup(t) ESP_OK
@@ -83,7 +83,13 @@ static const volatile uint32_t *shared_heartbeat = &heartbeat;
 #define nvs_get_u32(n,k,out) (*(out) = 101167, ESP_OK)
 #define nvs_set_u64(n,k,v) (writes++, has_reading = true, stored = (v), ESP_OK)
 #define nvs_commit(n) commit_error
-static int current_cause(void) { return cause; }
+static uint32_t current_causes(void)
+{
+    if (cause == TIMER_AND_TRAP) {
+        return (1U << ESP_SLEEP_WAKEUP_TIMER) | (1U << ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG);
+    }
+    return 1U << cause;
+}
 static int current_reset(void) { return reset; }
 void publish_report(const report_t *report) { last = *report; }
 #include "../main/pulse_cnt_main.c"
@@ -131,7 +137,8 @@ int main(int argc, char **argv)
         assert(wakes == 1 && counts[stable_level] == 101177);
     } else if (!strcmp(scenario, "trap")) {
         samples(false, 4);
-        assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
+        assert(wake(TIMER_AND_TRAP) == 1);
+        assert(!strcmp(last.wake, "TRAP"));
         assert(loads == 2 && last.count == 101168 && last.diagnostics.traps == 1);
         assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);
         assert(wake(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == 1);

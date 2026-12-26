@@ -167,11 +167,11 @@ static const char *reset_name(esp_reset_reason_t reason)
 
 void app_main(void)
 {
-    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    uint32_t causes = esp_sleep_get_wakeup_causes();
     esp_reset_reason_t reset = esp_reset_reason();
-    bool trap = cause == ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG;
-    bool timer = cause == ESP_SLEEP_WAKEUP_TIMER;
-    bool pulse = cause == ESP_SLEEP_WAKEUP_ULP;
+    bool trap = causes & (1U << ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG);
+    bool timer = causes & (1U << ESP_SLEEP_WAKEUP_TIMER);
+    bool pulse = causes & (1U << ESP_SLEEP_WAKEUP_ULP);
     if (reset != ESP_RST_DEEPSLEEP && !(reset == ESP_RST_SW && restart_guard == RESTART_PENDING)) {
         restart_guard = 0;
         diagnostics = (diagnostics_t){0};
