@@ -166,8 +166,16 @@ static fault_t snapshot(reading_t *reading)
                 return INVALID_STATE;
             }
         }
-        if (current == LEVEL_UNKNOWN || check != count_check(count, current)) {
+        if (current == LEVEL_UNKNOWN) {
             return INVALID_STATE;
+        }
+        uint32_t check_error = check ^ count_check(count, current);
+        if (check_error) {
+            // Require an intact selector and unanimous counts before repairing the check.
+            if (corrected || __builtin_popcount(check_error) != 1) {
+                return INVALID_STATE;
+            }
+            corrected = true;
         }
         if (count < reading->count) {
             return REGRESSION;

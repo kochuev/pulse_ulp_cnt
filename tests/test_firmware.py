@@ -39,6 +39,7 @@ class FirmwareTests(unittest.TestCase):
                          "brief_progress", "software_reset", "watchdog", "restart_checkpoint",
                          "corrupt_saved", "corrupt_raw", "selector", "selector_bad_count", "report_fault",
                          "count_vote", "no_majority", "fault_cooldown", "fault_override",
+                         "check_bit", "check_multiple", "check_and_count",
                          "reload_reset", "bad_backup", "watchdog_restart", "probe_reset", "retry_boundary"):
             with self.subTest(scenario=scenario):
                 subprocess.run([self.bin_dir / "meter", scenario], check=True, timeout=5)
