@@ -45,7 +45,7 @@ class FirmwareTests(unittest.TestCase):
                 subprocess.run([self.bin_dir / "meter", scenario], check=True, timeout=5)
 
     def test_wifi(self):
-        for scenario in ("retry", "cached", "timeout", "stop", "restart", "mqtt_stop",
+        for scenario in ("retry", "cached", "stale", "outage", "timeout", "stop", "restart", "mqtt_stop",
                          "restart_mqtt", "restart_cleanup", "restart_startup", "restart_after", "hook_failure"):
             with self.subTest(scenario=scenario):
                 subprocess.run([self.bin_dir / "wifi", scenario], check=True, timeout=5)

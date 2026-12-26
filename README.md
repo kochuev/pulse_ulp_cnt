@@ -113,7 +113,7 @@ may restart once if the final checkpoint succeeds. A persistent
 failure or three consecutive trap wakes suspend counting until the timer retries.
 Pulses during downtime cannot be reconstructed.
 
-The application arms the RTC hardware watchdog for 30 seconds at startup and
+The application arms the RTC hardware watchdog for 90 seconds at startup and
 disables it just before deep sleep. If the CPU gets stuck (including in MQTT
 shutdown), the watchdog resets the digital core without resetting the RTC.
 The next boot restores counting and defers automatic radio use for 60 seconds
@@ -125,11 +125,13 @@ not from power-on, and depends on the RTC clock.
 
 The CPU samples the battery before enabling Wi-Fi. It configures the station
 before starting the driver, waits for `WIFI_EVENT_STA_START` before connecting
-and waits for an IP address before starting MQTT. Station startup and up to
-three connection attempts share a 10-second Wi-Fi budget. If available, the cached AP channel
-and BSSID get the first attempt (up to 3 seconds). Normal scans wait up to
-7 seconds each within the remaining budget. An early disconnect allows a retry
-without reconfiguring the station unless switching away from the cached AP.
+and waits for an IP address before starting MQTT. On every boot or wake,
+station startup and all connection attempts share one 60-second Wi-Fi budget.
+The station has up to 10 seconds to start. If available, the cached AP channel
+and BSSID get one attempt of up to 3 seconds. If that fails or there is no
+cache, the station scans all channels and prefers the strongest matching AP.
+Each scan and connection attempt gets up to 7 seconds, with a 500 ms pause
+between scans. Retries stop when the budget runs out or the station gets an IP.
 An unexpected station stop fails the report. A restart guard covers application
 startup through sleep entry. On a system restart the reporting task yields to
 ESP-IDF instead of scheduling a retry or entering deep sleep. The shutdown
@@ -215,7 +217,7 @@ Before deployment, use a spare board and a controlled switch or pulse source:
    verify the corresponding diagnostics and resumed counting.
 3. Disconnect the AP and broker separately. Verify bounded awake time, recovery
    on reconnection, and that the retained total matches the saved reading.
-   On a spare board, block reporting for over 30 seconds and verify one
+   On a spare board, block reporting for over 90 seconds and verify one
    watchdog reset, a radio cooldown and a subsequent report. Inject a pulse
    during reporting, trigger a software restart and check the retained total.
 4. Measure supply current with USB disconnected for open and closed contacts,

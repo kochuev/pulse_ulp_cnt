@@ -118,7 +118,7 @@ static time_t clock_s = 100;
 #define rtc_wdt_protect_on() ((void)0)
 #define rtc_wdt_disable() (watchdog_armed = false)
 #define rtc_wdt_set_stage(stage,action) ESP_OK
-#define rtc_wdt_set_time(stage,ms) (assert((ms) == 30000), ESP_OK)
+#define rtc_wdt_set_time(stage,ms) (assert((ms) == 90000), ESP_OK)
 #define rtc_wdt_enable() (watchdog_armed = true)
 #define esp_deep_sleep_start() (assert(!watchdog_armed), longjmp(exit_point, 1))
 #define esp_restart() longjmp(exit_point, 2)
