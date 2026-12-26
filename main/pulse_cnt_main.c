@@ -38,6 +38,10 @@ static RTC_DATA_ATTR uint32_t wakeups;
 static RTC_DATA_ATTR uint64_t total_active_us;
 static RTC_DATA_ATTR bool waiting_for_release;
 static RTC_DATA_ATTR time_t timer_deadline;
+static RTC_DATA_ATTR time_t retry_after;
+static RTC_DATA_ATTR uint32_t wifi_failures;
+static RTC_DATA_ATTR uint32_t mqtt_failures;
+static RTC_DATA_ATTR uint32_t consecutive_failures;
 // Unlike RTC_DATA_ATTR, this guard must survive esp_restart().
 static RTC_NOINIT_ATTR uint32_t restart_guard;
 
@@ -174,6 +178,34 @@ static const char *reset_name(esp_reset_reason_t reason)
     }
 }
 
+static void try_report(report_t *report)
+{
+    if (!report->manual && time(NULL) < retry_after) {
+        return;
+    }
+    report->diagnostics = diagnostics;
+    report->wifi_failures = wifi_failures;
+    report->mqtt_failures = mqtt_failures;
+    report->consecutive_failures = consecutive_failures;
+    report_result_t result = publish_report(report);
+    if (result == REPORT_OK) {
+        consecutive_failures = 0;
+        retry_after = 0;
+        return;
+    }
+    if (result == REPORT_WIFI_FAILED) {
+        wifi_failures++;
+    } else {
+        mqtt_failures++;
+    }
+    if (consecutive_failures < UINT32_MAX) {
+        consecutive_failures++;
+    }
+    unsigned delay_s = consecutive_failures >= 6 ? 1800 : 60U << (consecutive_failures - 1);
+    retry_after = time(NULL) + delay_s;
+    ESP_LOGW(TAG, "Report retry in %u s", delay_s);
+}
+
 static void finish_cycle(bool release_only)
 {
     ESP_ERROR_CHECK(rtc_gpio_init(BUTTON_GPIO));
@@ -187,6 +219,10 @@ static void finish_cycle(bool release_only)
     time_t now = time(NULL);
     if (!release_only) {
         timer_deadline = now + CONFIG_PROJECT_DEEP_SLEEP_INTERVAL_SEC;
+        // Keep regular checkpoints during long outages, without postponing the retry.
+        if (retry_after > now && retry_after < timer_deadline) {
+            timer_deadline = retry_after;
+        }
     }
     time_t remaining = timer_deadline > now ? timer_deadline - now : 1;
     ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(remaining * 1000000ULL));
@@ -253,9 +289,8 @@ void app_main(void)
             ESP_LOGE(TAG, "Cannot restore reading: %s; retrying after sleep", esp_err_to_name(err));
             if (nvs) {
                 nvs_close(nvs);
-                report.diagnostics = diagnostics;
                 report.recovery = "STORAGE_ERROR";
-                publish_report(&report);
+                try_report(&report);
             }
             finish_cycle(false);
             return;
@@ -312,8 +347,7 @@ void app_main(void)
     }
     report.checkpointed = err == ESP_OK;
     report.count = saved.count;
-    report.diagnostics = diagnostics;
-    publish_report(&report);
+    try_report(&report);
 
     if (suspended && consecutive_traps < 3 && report.checkpointed && restart_guard != RESTART_PENDING) {
         restart_guard = RESTART_PENDING;

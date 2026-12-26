@@ -30,7 +30,8 @@ class FirmwareTests(unittest.TestCase):
         ], check=True)
 
     def test_meter(self):
-        for scenario in ("bounce", "threshold", "trap", "stall", "retries", "storage", "commit", "uptime", "button"):
+        for scenario in ("bounce", "threshold", "trap", "stall", "retries", "storage", "commit",
+                         "uptime", "button", "backoff"):
             with self.subTest(scenario=scenario):
                 subprocess.run([self.binary, scenario], check=True, timeout=5)
 

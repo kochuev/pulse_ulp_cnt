@@ -44,6 +44,10 @@ static const char discovery[] =
     DIAGNOSTIC("reset", "Reset Reason", "")
     DIAGNOSTIC("gpio", "GPIO Level", "")
     DIAGNOSTIC("wifi_ms", "Wi-Fi Connection Time", MILLIS)
+    DIAGNOSTIC("wifi_reason", "Last Wi-Fi Disconnect Reason", "")
+    DIAGNOSTIC("wifi_failures", "Wi-Fi Connection Failures", INCREASING)
+    DIAGNOSTIC("mqtt_failures", "MQTT Failures", INCREASING)
+    DIAGNOSTIC("consecutive_failures", "Consecutive Reporting Failures", "")
     DIAGNOSTIC("active_ms", "Previous Active Time", MILLIS)
     DIAGNOSTIC("uptime_s", "Device Uptime", DURATION)
     DIAGNOSTIC("ulp_uptime_s", "ULP Uptime", DURATION)
@@ -55,11 +59,11 @@ static const char discovery[] =
 static RTC_DATA_ATTR uint8_t channel;
 static RTC_DATA_ATTR uint8_t bssid[6];
 static RTC_DATA_ATTR time_t next_discovery;
-static RTC_DATA_ATTR time_t retry_after;
-static RTC_DATA_ATTR unsigned failures;
+static RTC_DATA_ATTR uint8_t wifi_reason;
 
 enum { GOT_IP = BIT0, DISCONNECTED = BIT1, SENT = BIT2, FAILED = BIT3 };
 static EventGroupHandle_t events;
+static uint8_t disconnect_reason;
 static int8_t rssi;
 static uint32_t wifi_ms;
 static float voltage;
@@ -68,10 +72,30 @@ static bool send_discovery;
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    xEventGroupSetBits(events, base == IP_EVENT ? GOT_IP : DISCONNECTED);
+    if (base == IP_EVENT) {
+        xEventGroupSetBits(events, GOT_IP);
+    } else {
+        disconnect_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+        xEventGroupSetBits(events, DISCONNECTED);
+    }
 }
 
-static esp_err_t connect_wifi(void)
+static void record_disconnect(void)
+{
+    wifi_reason = disconnect_reason;
+    ESP_LOGW(TAG, "Wi-Fi disconnected: reason %u", wifi_reason);
+}
+
+static TickType_t wifi_wait(int64_t deadline, int64_t limit_ms)
+{
+    int64_t remaining_ms = (deadline - esp_timer_get_time()) / 1000;
+    if (remaining_ms <= 0) {
+        return 0;
+    }
+    return pdMS_TO_TICKS(remaining_ms < limit_ms ? remaining_ms : limit_ms);
+}
+
+static esp_err_t connect_wifi(int64_t deadline)
 {
     wifi_config_t config = {
         .sta = {
@@ -80,7 +104,12 @@ static esp_err_t connect_wifi(void)
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
         },
     };
-    for (int cached = channel != 0; cached >= 0; --cached) {
+    esp_err_t err = ESP_ERR_TIMEOUT;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        if (!wifi_wait(deadline, 10000)) {
+            return ESP_ERR_TIMEOUT;
+        }
+        bool cached = attempt == 1 && channel != 0;
         config.sta.channel = cached ? channel : 0;
         config.sta.bssid_set = cached;
         if (cached) {
@@ -88,17 +117,14 @@ static esp_err_t connect_wifi(void)
         }
         ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "Station configuration");
         xEventGroupClearBits(events, GOT_IP | DISCONNECTED);
-        esp_err_t err = esp_wifi_connect();
+        err = esp_wifi_connect();
         if (err != ESP_OK) {
             channel = 0;
-            ESP_LOGE(TAG, "Station connect: %s", esp_err_to_name(err));
-            if (cached) {
-                continue;
-            }
-            return err;
+            ESP_LOGW(TAG, "Wi-Fi attempt %d: %s", attempt, esp_err_to_name(err));
+            continue;
         }
         EventBits_t bits = xEventGroupWaitBits(events, GOT_IP | DISCONNECTED, pdTRUE, pdFALSE,
-                                              pdMS_TO_TICKS(cached ? 3000 : 7000));
+                                              wifi_wait(deadline, cached ? 3000 : 7000));
         if ((bits & GOT_IP) && !(bits & DISCONNECTED)) {
             wifi_ap_record_t ap;
             ESP_RETURN_ON_ERROR(esp_wifi_sta_get_ap_info(&ap), TAG, "AP information");
@@ -108,12 +134,20 @@ static esp_err_t connect_wifi(void)
             return ESP_OK;
         }
         channel = 0;
-        if (cached && !(bits & DISCONNECTED)) {
-            ESP_RETURN_ON_ERROR(esp_wifi_disconnect(), TAG, "Cancel cached connection");
-            xEventGroupWaitBits(events, DISCONNECTED, pdTRUE, pdFALSE, pdMS_TO_TICKS(500));
+        if (bits & DISCONNECTED) {
+            record_disconnect();
+            err = ESP_ERR_WIFI_NOT_CONNECT;
+            continue;
+        }
+        ESP_LOGW(TAG, "Wi-Fi attempt %d (%s) timed out waiting for IP", attempt, cached ? "cached" : "scan");
+        err = ESP_ERR_TIMEOUT;
+        if (attempt < 3 && wifi_wait(deadline, 500)) {
+            ESP_RETURN_ON_ERROR(esp_wifi_disconnect(), TAG, "Cancel Wi-Fi connection");
+            // Drain the intentional disconnect before starting the next attempt.
+            xEventGroupWaitBits(events, DISCONNECTED, pdTRUE, pdFALSE, wifi_wait(deadline, 500));
         }
     }
-    return ESP_ERR_TIMEOUT;
+    return err;
 }
 
 // Only the MQTT event task touches the pending QoS 1 message IDs.
@@ -138,7 +172,7 @@ static bool queue_message(esp_mqtt_client_handle_t client, const char *topic, co
 
 static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report)
 {
-    char payload[512];
+    char payload[640];
     const diagnostics_t *d = &report->diagnostics;
     if (send_discovery && !queue_message(client, CONFIG_TOPIC, discovery)) {
         return false;
@@ -170,9 +204,12 @@ static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report
         ",\"nvs_errors\":%" PRIu32 ",\"wifi_ms\":%" PRIu32 ",\"active_ms\":%" PRIu32
         ",\"uptime_s\":%" PRIu32 ",\"ulp_uptime_s\":%" PRIu32
         ",\"wakeups\":%" PRIu32 ",\"total_active_s\":%" PRIu32
+        ",\"wifi_reason\":%u,\"wifi_failures\":%" PRIu32
+        ",\"mqtt_failures\":%" PRIu32 ",\"consecutive_failures\":%" PRIu32
         ",\"gpio\":\"%s\",\"wake\":\"%s\",\"reset\":\"%s\",\"recovery\":\"%s\"}",
         report->heartbeat, d->traps, d->failures, d->nvs_errors, wifi_ms, d->active_ms,
         report->uptime_s, report->ulp_uptime_s, report->wakeups, report->total_active_s,
+        wifi_reason, report->wifi_failures, report->mqtt_failures, report->consecutive_failures,
         report->gpio == 0 ? "LOW" : report->gpio == 1 ? "HIGH" : "UNKNOWN",
         report->wake, report->reset, report->recovery);
     return len > 0 && (size_t)len < sizeof(payload) && queue_message(client, TOPIC("diagnostics"), payload);
@@ -196,7 +233,19 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 break;
             }
         }
-    } else if (id == MQTT_EVENT_ERROR || id == MQTT_EVENT_DISCONNECTED) {
+    } else if (id == MQTT_EVENT_ERROR) {
+        const esp_mqtt_error_codes_t *error = event->error_handle;
+        if (error && error->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+            ESP_LOGE(TAG, "MQTT broker refused connection: code %d", error->connect_return_code);
+        } else if (error && error->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+            ESP_LOGE(TAG, "MQTT transport: %s, TLS %d, socket errno %d",
+                     esp_err_to_name(error->esp_tls_last_esp_err), error->esp_tls_stack_err,
+                     error->esp_transport_sock_errno);
+        } else {
+            ESP_LOGE(TAG, "MQTT client error");
+        }
+        xEventGroupSetBits(events, FAILED);
+    } else if (id == MQTT_EVENT_DISCONNECTED) {
         xEventGroupSetBits(events, FAILED);
     }
 }
@@ -223,7 +272,16 @@ static esp_err_t send_mqtt(const report_t *report)
         EventBits_t bits = xEventGroupWaitBits(events, SENT | FAILED | DISCONNECTED, pdFALSE, pdFALSE,
                                               pdMS_TO_TICKS(5000));
         if (!(bits & SENT)) {
-            err = bits ? ESP_FAIL : ESP_ERR_TIMEOUT;
+            if (bits & DISCONNECTED) {
+                record_disconnect();
+                err = ESP_ERR_WIFI_NOT_CONNECT;
+            } else if (bits & FAILED) {
+                ESP_LOGE(TAG, "MQTT failed or disconnected before all acknowledgments");
+                err = ESP_FAIL;
+            } else {
+                ESP_LOGE(TAG, "MQTT connection or acknowledgment timeout (5 s)");
+                err = ESP_ERR_TIMEOUT;
+            }
         }
         esp_mqtt_client_stop(client);
     }
@@ -247,36 +305,33 @@ static esp_err_t start_wifi(void)
     return esp_wifi_start();
 }
 
-void publish_report(const report_t *report)
+report_result_t publish_report(const report_t *report)
 {
     time_t now = time(NULL);
-    if (!report->manual && now < retry_after) {
-        return;
-    }
     send_discovery = report->manual || now >= next_discovery;
     battery_valid = read_battery_voltage(&voltage) == ESP_OK;
     int64_t start = esp_timer_get_time();
     events = xEventGroupCreate();
+    report_result_t failure = REPORT_WIFI_FAILED;
     esp_err_t err = events ? start_wifi() : ESP_ERR_NO_MEM;
     if (err == ESP_OK) {
-        err = connect_wifi();
+        err = connect_wifi(start + 10000000);
         if (err == ESP_OK) {
             wifi_ms = (esp_timer_get_time() - start) / 1000;
             err = send_mqtt(report);
+            if (err != ESP_ERR_WIFI_NOT_CONNECT) {
+                failure = REPORT_MQTT_FAILED;
+            }
         }
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
     }
     if (err != ESP_OK) {
-        if (failures < 6) {
-            failures++;
-        }
-        retry_after = now + (60 << (failures - 1));
-        ESP_LOGE(TAG, "Report failed: %s; retry in %ld s or later", esp_err_to_name(err), (long)(retry_after - now));
-        return;
+        ESP_LOGE(TAG, "%s report failed: %s", failure == REPORT_WIFI_FAILED ? "Wi-Fi" : "MQTT",
+                 esp_err_to_name(err));
+        return failure;
     }
-    failures = 0;
-    retry_after = 0;
     if (send_discovery) {
         next_discovery = now + 86400;
     }
+    return REPORT_OK;
 }

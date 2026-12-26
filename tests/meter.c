@@ -109,7 +109,13 @@ static uint32_t current_causes(void)
     return 1U << cause;
 }
 static int current_reset(void) { return reset; }
-void publish_report(const report_t *report) { reports++; last = *report; }
+static report_result_t network;
+report_result_t publish_report(const report_t *report)
+{
+    reports++;
+    last = *report;
+    return network;
+}
 #include "../main/pulse_cnt_main.c"
 
 static int wake(int reason)
@@ -139,6 +145,42 @@ int main(int argc, char **argv)
     }
     assert(wake(BOOT) == 1);
     assert(last.count == 101167 && last.checkpointed && stable_level == 0);
+    if (!strcmp(scenario, "backoff")) {
+        const unsigned delays[] = {60, 120, 240, 480, 960, 1800, 1800};
+        for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+            network = i == 0 ? REPORT_WIFI_FAILED : REPORT_MQTT_FAILED;
+            samples(true, 5);
+            assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1);
+            assert(reports == i + 2 && last.consecutive_failures == i);
+            unsigned first = delays[i] > 900 ? 900 : delays[i];
+            assert(timer_us == first * 1000000ULL);
+            if (delays[i] > first) {
+                clock_s += first;
+                samples(true, 5);
+                assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && reports == i + 2);
+                assert(timer_us == (delays[i] - first) * 1000000ULL);
+                clock_s -= first;
+            }
+            clock_s += delays[i];
+        }
+        network = REPORT_OK;
+        samples(true, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && timer_us == 900000000);
+        assert(last.wifi_failures == 1 && last.mqtt_failures == 6 && last.consecutive_failures == 7);
+        network = REPORT_WIFI_FAILED;
+        samples(true, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_TIMER) == 1 && timer_us == 60000000);
+        assert(last.consecutive_failures == 0);
+        int before = reports;
+        clock_s += 10;
+        samples(false, 5);
+        assert(wake(ESP_SLEEP_WAKEUP_ULP) == 1 && reports == before && timer_us == 50000000);
+        assert((uint32_t)stored == 101168);
+        network = REPORT_OK;
+        assert(wake(ESP_SLEEP_WAKEUP_EXT1) == 1 && reports == before + 1);
+        assert(last.manual && last.wifi_failures == 2 && timer_us == 900000000);
+        return 0;
+    }
     if (!strcmp(scenario, "button")) {
         assert(button_mode == ESP_EXT1_WAKEUP_ANY_LOW);
         pressed = true;
