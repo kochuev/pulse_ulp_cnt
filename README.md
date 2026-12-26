@@ -77,10 +77,17 @@ Pulses during downtime cannot be reconstructed.
 
 ## Reporting and diagnostics
 
-The CPU samples the battery before enabling Wi-Fi. It tries the cached AP
-channel and BSSID first, then falls back to normal scanning. Failed reports
-defer radio use for 1, 2, 4, 8, 16 or 32 minutes, until the next eligible wake.
-This does not delay ULP sampling or the periodic checkpoint.
+The CPU samples the battery before enabling Wi-Fi. Up to three connection
+attempts share a 10-second Wi-Fi budget. If available, the cached AP channel
+and BSSID get the first attempt (up to 3 seconds). Normal scans wait up to
+7 seconds each within the remaining budget. An early disconnect allows a retry.
+Serial logs distinguish Wi-Fi disconnects and timeouts from MQTT broker refusals,
+transport errors and missing acknowledgments.
+
+Failed reports schedule timer retries after 1, 2, 4, 8, 16 and then 30 minutes
+until a report succeeds. Earlier timer or pulse wakes still checkpoint the
+reading without enabling the radio or postponing the retry. Success restores
+the regular interval.
 
 On boards with an active-low FLASH/BOOT button on GPIO0, press it during deep
 sleep to request an immediate report and refresh MQTT discovery, even during
@@ -103,7 +110,7 @@ Hang count tracks silent stalls separately from traps. Diagnostic counters
 survive deep sleep but are not lifetime totals. GPIO is a snapshot, not an
 edge history.
 
-The same report includes four Home Assistant diagnostics, reset on a full boot:
+The same report includes these Home Assistant diagnostics, reset on a full boot:
 
 | Sensor | JSON key | Meaning |
 | --- | --- | --- |
@@ -111,6 +118,10 @@ The same report includes four Home Assistant diagnostics, reset on a full boot:
 | ULP Uptime | `ulp_uptime_s` | Seconds since the last verified ULP start or recovery, zero while suspended |
 | Wakeup Count | `wakeups` | Deep-sleep wakeups, excluding the initial boot |
 | Total Active Time | `total_active_s` | Cumulative CPU awake seconds through the previous completed cycle |
+| Last Wi-Fi Disconnect Reason | `wifi_reason` | ESP-IDF disconnect reason code, 0 if none recorded; excludes normal radio shutdown |
+| Wi-Fi Connection Failures | `wifi_failures` | Reports lost to Wi-Fi failures, not individual connection attempts |
+| MQTT Failures | `mqtt_failures` | Reports that failed at the MQTT stage |
+| Consecutive Reporting Failures | `consecutive_failures` | Failed reports immediately preceding this report; resets after acknowledgment |
 
 Keep the ESP-IDF RTC-backed system clock enabled for uptime across deep sleep.
 Active time excludes bootloader time and the final sleep transition. The totals

@@ -13,6 +13,9 @@ typedef struct {
 
 typedef struct {
     diagnostics_t diagnostics;
+    uint32_t wifi_failures;
+    uint32_t mqtt_failures;
+    uint32_t consecutive_failures;
     uint32_t count;
     uint32_t heartbeat;
     uint32_t gpio;
@@ -27,4 +30,6 @@ typedef struct {
     bool manual;
 } report_t;
 
-void publish_report(const report_t *report);
+typedef enum { REPORT_OK, REPORT_WIFI_FAILED, REPORT_MQTT_FAILED } report_result_t;
+
+report_result_t publish_report(const report_t *report);
