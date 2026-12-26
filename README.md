@@ -4,6 +4,19 @@ The ULP RISC-V coprocessor counts pulses while the main CPU sleeps. The CPU
 periodically checkpoints the reading and publishes retained MQTT sensor states
 and Home Assistant device discovery. The target is ESP32-S2 with ESP-IDF 6.1.
 
+## Where to find the code
+
+| File under `main/` | Responsibility |
+| --- | --- |
+| `ulp/main.c` | Sample the switch, reject bounce and count closures while the CPU sleeps. |
+| `ulp/timing.h` | Set the sampling interval, settling delay and debounce length. |
+| `ulp/count_slots.h` | Define how both processors store a reading and publish a new slot. |
+| `ulp_control.c` | Start and stop the ULP, validate shared readings and check heartbeat progress. |
+| `reading_store.c` | Save the count and switch level together in flash and read older meters' counts. |
+| `pulse_cnt_main.c` | Handle wakes, choose the trusted reading, coordinate recovery, schedule reports and return to sleep. |
+| `telemetry.c` | Connect to Wi-Fi, publish Home Assistant data and wait for MQTT acknowledgments. |
+| `battery.c` | Measure battery voltage and estimate charge. |
+
 ## Wiring and sampling
 
 - Connect a passive, normally open reed switch between GPIO21 and GND.

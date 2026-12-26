@@ -112,7 +112,8 @@ void init_restart_guard(void)
 
 static void wifi_shutdown(void)
 {
-    // Runs before the default netif shutdown handler, which can wake the reporter.
+    // Mark the restart before ESP-IDF stops Wi-Fi. Otherwise the reporter
+    // could mistake that disconnect for a network failure and retry.
     mark_restart();
     ESP_LOGW(TAG, "System restart requested during Wi-Fi reporting");
 }
@@ -175,6 +176,8 @@ static esp_err_t connect_wifi(int64_t deadline)
         ESP_LOGE(TAG, "Timed out waiting for Wi-Fi station start");
         return ESP_ERR_TIMEOUT;
     }
+    // Try the last access point first. If it moved, use the remaining time
+    // to scan all channels rather than retrying the same address.
     bool cached = channel != 0;
     esp_err_t err = ESP_ERR_TIMEOUT;
     for (int attempt = 1; attempt <= 3; ++attempt) {
@@ -260,6 +263,7 @@ static bool queue_report(esp_mqtt_client_handle_t client, const report_t *report
     if (send_discovery && !queue_message(client, CONFIG_TOPIC, discovery)) {
         return false;
     }
+    // On a flash error, keep the broker's last saved total but send diagnostics.
     if (report->checkpointed) {
         snprintf(payload, sizeof(payload), "%" PRIu32, report->count);
         if (!queue_message(client, TOPIC("sensor"), payload)) {
@@ -318,6 +322,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             xEventGroupSetBits(events, FAILED);
         }
     } else if (id == MQTT_EVENT_PUBLISHED) {
+        // Acknowledgments can arrive out of order. Do not sleep until all are in.
         for (size_t i = 0; i < pending_count; ++i) {
             if (pending[i] == event->msg_id) {
                 pending[i] = pending[--pending_count];

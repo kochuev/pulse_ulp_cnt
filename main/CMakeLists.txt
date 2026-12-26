@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "pulse_cnt_main.c" "battery.c" "telemetry.c"
+    SRCS "pulse_cnt_main.c" "ulp_control.c" "reading_store.c" "battery.c" "telemetry.c"
     INCLUDE_DIRS ""
     REQUIRES soc nvs_flash ulp esp_adc esp_timer esp_event esp_wifi esp_netif esp_driver_gpio esp_app_format esp_hw_support
 )
@@ -18,7 +18,7 @@ set(ulp_riscv_sources "ulp/main.c")
 #
 # 3. List all the component source files which include automatically
 #    generated ULP export file, ${ulp_app_name}.h:
-set(ulp_exp_dep_srcs "pulse_cnt_main.c")
+set(ulp_exp_dep_srcs "ulp_control.c")
 
 #
 # 4. Call function to build ULP binary and embed in project using the argument

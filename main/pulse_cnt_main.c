@@ -2,22 +2,14 @@
 #include "driver/rtc_io.h"
 #include "esp_attr.h"
 #include "esp_log.h"
-#include "esp_rom_sys.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "nvs_flash.h"
 #include "rtc_wdt.h"
 #include "soc/reset_reasons.h"
-#include "ulp_riscv.h"
-#include "ulp_main.h"
-#include "ulp/timing.h"
+#include "reading_store.h"
 #include "telemetry.h"
-
-extern const uint8_t ulp_main_bin_start[] asm("_binary_ulp_main_bin_start");
-extern const uint8_t ulp_main_bin_end[] asm("_binary_ulp_main_bin_end");
+#include "ulp_control.h"
 
 #define TAG "GAS_METER"
 #define RESTART_PENDING 0x554c5052U
@@ -25,13 +17,10 @@ extern const uint8_t ulp_main_bin_end[] asm("_binary_ulp_main_bin_end");
 #define SESSION_MAGIC 0x4D545231U
 #define AWAKE_LIMIT_MS 30000U
 
-typedef struct {
-    uint32_t count;
-    uint32_t level;
-} reading_t;
-
-typedef enum { HEALTHY, TRAP, STALL, REGRESSION, INVALID_STATE } fault_t;
 static const char *const reasons[] = {"NONE", "TRAP", "HEARTBEAT", "COUNTER_REGRESSION", "INVALID_STATE"};
+
+// NOINIT survives a software restart. Trust it only after checking the reset
+// cause and session marker: on power-up these words can contain anything.
 static RTC_NOINIT_ATTR fault_t last_fault;
 static RTC_NOINIT_ATTR uint32_t session_magic;
 static RTC_NOINIT_ATTR volatile uint32_t live_marker;
@@ -40,6 +29,9 @@ static RTC_NOINIT_ATTR volatile uint32_t recovery_check;
 static RTC_NOINIT_ATTR time_t watchdog_until;
 static RTC_NOINIT_ATTR uint32_t watchdog_marker;
 static RTC_NOINIT_ATTR diagnostics_t diagnostics;
+static RTC_NOINIT_ATTR uint32_t restart_guard;
+
+// These values survive deep sleep, but start fresh after a restart.
 static RTC_DATA_ATTR bool initialized;
 static RTC_DATA_ATTR bool suspended;
 static RTC_DATA_ATTR uint32_t consecutive_traps;
@@ -56,12 +48,10 @@ static RTC_DATA_ATTR time_t integrity_report_after;
 static RTC_DATA_ATTR uint32_t wifi_failures;
 static RTC_DATA_ATTR uint32_t mqtt_failures;
 static RTC_DATA_ATTR uint32_t consecutive_failures;
-// Unlike RTC_DATA_ATTR, this guard must survive esp_restart().
-static RTC_NOINIT_ATTR uint32_t restart_guard;
 
 static void arm_awake_watchdog(void)
 {
-    // A blocked MQTT teardown must not depend on the scheduler to time out.
+    // If MQTT shutdown gets stuck, the hardware timer can still reset the CPU.
     rtc_wdt_protect_off();
     rtc_wdt_disable();
     ESP_ERROR_CHECK(rtc_wdt_set_stage(RTC_WDT_STAGE0, RTC_WDT_STAGE_ACTION_RESET_SYSTEM));
@@ -71,129 +61,14 @@ static void arm_awake_watchdog(void)
     watchdog_marker = SESSION_MAGIC;
 }
 
-static esp_err_t restore(nvs_handle_t nvs, reading_t *reading)
-{
-    uint64_t packed;
-    esp_err_t err = nvs_get_u64(nvs, "reading", &packed);
-    if (err == ESP_OK) {
-        if ((packed >> 32) > LEVEL_UNKNOWN) {
-            return ESP_ERR_INVALID_STATE;
-        }
-        reading->level = packed >> 32;
-        reading->count = (uint32_t)packed;
-        return ESP_OK;
-    }
-    if (err != ESP_ERR_NVS_NOT_FOUND) {
-        return err;
-    }
-
-    // Older firmware only stored the count. Establish a baseline without an edge.
-    reading->level = LEVEL_UNKNOWN;
-    err = nvs_get_u32(nvs, "pulse_count", &reading->count);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        reading->count = 0;
-        return ESP_OK;
-    }
-    return err;
-}
-
-static esp_err_t store_reading(nvs_handle_t nvs, reading_t reading)
-{
-    static RTC_DATA_ATTR bool commit_pending;
-    uint64_t packed = ((uint64_t)reading.level << 32) | reading.count;
-    uint64_t previous;
-    esp_err_t err = nvs_get_u64(nvs, "reading", &previous);
-    if (err == ESP_OK) {
-        if (previous == packed && !commit_pending) {
-            return ESP_OK;
-        }
-        if ((uint32_t)previous > reading.count || (previous >> 32) > LEVEL_UNKNOWN) {
-            return ESP_ERR_INVALID_STATE;
-        }
-    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
-        return err;
-    }
-    err = nvs_set_u64(nvs, "reading", packed);
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
-        commit_pending = err != ESP_OK;
-    }
-    return err;
-}
-
 static esp_err_t checkpoint(nvs_handle_t nvs, reading_t reading)
 {
     esp_err_t err = store_reading(nvs, reading);
     if (err == ESP_OK) {
+        // Only discard the backup once flash holds the same reading.
         recovery_reading.level = UINT32_MAX;
     }
     return err;
-}
-
-static fault_t snapshot(reading_t *reading)
-{
-    const volatile uint32_t *level = &ulp_stable_level;
-    const volatile uint32_t *counts = ulp_counts;
-    const volatile uint32_t *slot_checks = ulp_checks;
-    const volatile uint32_t *raw = &ulp_raw_level;
-    const volatile uint32_t *fault = &ulp_state_fault;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        uint32_t selector = *level;
-        uint32_t current = decode_slot(selector);
-        bool corrected = current > LEVEL_UNKNOWN;
-        if (corrected) {
-            // Only the CPU salvages a one-bit error. Still restart the faulty ULP.
-            if (__builtin_popcount(selector ^ SLOT_LOW) == 1) {
-                current = 0;
-            } else if (__builtin_popcount(selector ^ SLOT_HIGH) == 1) {
-                current = 1;
-            } else {
-                return INVALID_STATE;
-            }
-        }
-        uint32_t count = counts[current];
-        uint32_t second = counts[current + SLOT_COUNT];
-        uint32_t third = counts[current + 2 * SLOT_COUNT];
-        uint32_t check = slot_checks[current];
-        if (*level != selector) {
-            continue;
-        }
-        if (count != second || count != third) {
-            corrected = true;
-            if (second == third) {
-                count = second;
-            } else if (count != second && count != third) {
-                return INVALID_STATE;
-            }
-        }
-        if (current == LEVEL_UNKNOWN) {
-            return INVALID_STATE;
-        }
-        uint32_t check_error = check ^ count_check(count, current);
-        if (check_error) {
-            // Require an intact selector and unanimous counts before repairing the check.
-            if (corrected || __builtin_popcount(check_error) != 1) {
-                return INVALID_STATE;
-            }
-            corrected = true;
-        }
-        if (count < reading->count) {
-            return REGRESSION;
-        }
-        // A bad raw sample requires recovery, but does not invalidate a sealed edge.
-        *reading = (reading_t){count, current};
-        return corrected || *fault || *raw > 1 ? INVALID_STATE : HEALTHY;
-    }
-    return INVALID_STATE;
-}
-
-static fault_t probe_ulp(reading_t *reading)
-{
-    const volatile uint32_t *heartbeat = &ulp_heartbeat;
-    uint32_t before = *heartbeat;
-    vTaskDelay(pdMS_TO_TICKS(80));
-    fault_t fault = snapshot(reading);
-    return fault == HEALTHY && *heartbeat == before ? STALL : fault;
 }
 
 static void record_fault(fault_t fault)
@@ -211,32 +86,9 @@ static void record_fault(fault_t fault)
     ESP_LOGW(TAG, "ULP recovery: %s", reasons[fault]);
 }
 
-static void stop_ulp(void)
-{
-    ulp_riscv_timer_stop();
-    ulp_riscv_reset();
-    esp_rom_delay_us(20);
-}
-
-static esp_err_t start_ulp(reading_t reading)
-{
-    if (reading.level > LEVEL_UNKNOWN) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_err_t err = ulp_riscv_load_binary(ulp_main_bin_start, ulp_main_bin_end - ulp_main_bin_start);
-    if (err != ESP_OK) {
-        return err;
-    }
-    write_count(ulp_counts, reading.level, reading.count);
-    ulp_checks[reading.level] = count_check(reading.count, reading.level);
-    ulp_stable_level = encode_slot(reading.level);
-    err = ulp_set_wakeup_period(0, ULP_SLEEP_US);
-    return err == ESP_OK ? ulp_riscv_run() : err;
-}
-
 static void retain_recovery_reading(void)
 {
-    // Publish outside the ULP load region before invalidating the live slot.
+    // The loader clears the ULP memory. Keep a checked copy elsewhere first.
     recovery_reading = saved;
     recovery_check = count_check(saved.count, saved.level);
     live_marker = 0;
@@ -244,10 +96,10 @@ static void retain_recovery_reading(void)
 
 static bool recover(bool running)
 {
-    const volatile uint32_t *heartbeat = &ulp_heartbeat;
-    stop_ulp();
+    counter_stop();
     if (running) {
-        snapshot(&saved);
+        // A pulse may have arrived between the health check and stopping the ULP.
+        counter_snapshot(&saved);
     }
     retain_recovery_reading();
     // Repeated trap wakes can drain the battery even if each short probe passes.
@@ -257,29 +109,26 @@ static bool recover(bool running)
         return false;
     }
     for (int attempt = 1; attempt <= 3; ++attempt) {
-        esp_err_t err = start_ulp(saved);
+        esp_err_t err = counter_start(saved);
         if (err == ESP_OK) {
-            // Sealed edges are recoverable even while startup is being verified.
+            // A reset during the checks must not hide pulses already counted.
             live_marker = SESSION_MAGIC;
-            vTaskDelay(pdMS_TO_TICKS(80));
-            uint32_t first = *heartbeat;
-            vTaskDelay(pdMS_TO_TICKS(80));
-            fault_t fault = snapshot(&saved);
-            if (first >= 2 && *heartbeat > first && fault == HEALTHY) {
+            fault_t fault = counter_verify_start(&saved);
+            if (fault == HEALTHY) {
                 ulp_start_time = time(NULL);
                 ESP_LOGI(TAG, "ULP running on attempt %d", attempt);
                 return true;
             }
-            stop_ulp();
-            snapshot(&saved);
+            counter_stop();
+            counter_snapshot(&saved);
             retain_recovery_reading();
             err = ESP_ERR_TIMEOUT;
-            if (fault != HEALTHY && *heartbeat > first) {
+            if (fault != STALL) {
                 record_fault(fault);
                 err = ESP_ERR_INVALID_STATE;
             }
         } else {
-            stop_ulp();
+            counter_stop();
         }
         ESP_LOGE(TAG, "ULP attempt %d failed: %s", attempt, esp_err_to_name(err));
     }
@@ -304,6 +153,7 @@ static const char *reset_name(esp_reset_reason_t reason)
 
 static void try_report(report_t *report, bool integrity_fault)
 {
+    // A button press requests an immediate report, even during a network outage.
     if (!report->manual && time(NULL) < retry_after) {
         return;
     }
@@ -331,6 +181,7 @@ static void try_report(report_t *report, bool integrity_fault)
     if (consecutive_failures < UINT32_MAX) {
         consecutive_failures++;
     }
+    // Double the wait from one minute up to 30 minutes to protect the battery.
     unsigned delay_s = consecutive_failures >= 6 ? 1800 : 60U << (consecutive_failures - 1);
     retry_after = time(NULL) + delay_s;
     ESP_LOGW(TAG, "Report retry in %u s", delay_s);
@@ -367,11 +218,9 @@ static void finish_cycle(bool preserve_deadline)
     esp_deep_sleep_start();
 }
 
-void app_main(void)
+static time_t begin_cycle(esp_reset_reason_t reset)
 {
-    init_restart_guard();
-    uint32_t causes = esp_sleep_get_wakeup_causes();
-    esp_reset_reason_t reset = esp_reset_reason();
+    // Read the previous watchdog marker before arming this cycle's watchdog.
     bool watchdog = reset == ESP_RST_WDT && watchdog_marker == SESSION_MAGIC &&
                     esp_rom_get_reset_reason(0) == RESET_REASON_CORE_RTC_WDT;
     arm_awake_watchdog();
@@ -398,6 +247,8 @@ void app_main(void)
         watchdog_until = now + 60;
         ESP_LOGE(TAG, "Awake watchdog reset; deferring radio for 60 s");
     }
+    // A failed ULP recovery can restart the CPU during the radio cooldown.
+    // Keep the remaining wait, but ignore a deadline outside the original minute.
     if (watchdog_until > now && watchdog_until <= now + 60 && watchdog_until > retry_after) {
         retry_after = watchdog_until;
     }
@@ -409,6 +260,61 @@ void app_main(void)
         wakeups = 0;
         total_active_us = 0;
     }
+    return now;
+}
+
+static fault_t reconcile_retained_readings(fault_t fault)
+{
+    // Start with the flash reading. A reset during a reload may leave a newer
+    // backup, and a reset during reporting may leave an even newer live count.
+    reading_t backup = recovery_reading;
+    if (backup.level != UINT32_MAX) {
+        if (backup.level > LEVEL_UNKNOWN || recovery_check != count_check(backup.count, backup.level)) {
+            fault = INVALID_STATE;
+        } else if (backup.count >= saved.count) {
+            saved = backup;
+        }
+    }
+    if (live_marker == SESSION_MAGIC) {
+        counter_stop();
+        fault_t live_fault = counter_snapshot(&saved);
+        if (live_fault != HEALTHY) {
+            fault = live_fault;
+        }
+    }
+    return fault;
+}
+
+static esp_err_t check_after_report(nvs_handle_t nvs, esp_err_t err)
+{
+    // A wake signal sent while Wi-Fi was active cannot wake the CPU a second
+    // time. Check again now rather than leaving a stopped ULP until the timer.
+    yield_to_restart();
+    fault_t fault = counter_probe(&saved);
+    if (fault != HEALTHY) {
+        record_fault(fault);
+        suspended = !recover(true);
+        if (err == ESP_OK) {
+            err = checkpoint(nvs, saved);
+            if (err != ESP_OK) {
+                diagnostics.nvs_errors++;
+                ESP_LOGE(TAG, "Recovery checkpoint failed: %s", esp_err_to_name(err));
+            }
+        }
+    }
+    saved_check = count_check(saved.count, saved.level);
+    return err;
+}
+
+void app_main(void)
+{
+    init_restart_guard();
+    uint32_t causes = esp_sleep_get_wakeup_causes();
+    esp_reset_reason_t reset = esp_reset_reason();
+    time_t now = begin_cycle(reset);
+
+    // More than one source can wake us. Releasing the button must not hide
+    // a trap, a pulse threshold, or a report that is already due.
     bool trap = causes & (1U << ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG);
     bool timer = causes & (1U << ESP_SLEEP_WAKEUP_TIMER);
     bool pulse = causes & (1U << ESP_SLEEP_WAKEUP_ULP);
@@ -446,8 +352,9 @@ void app_main(void)
         fault = INVALID_STATE;
     }
     if (!initialized) {
+        // Without a trusted baseline, starting from zero could undo years of counts.
         if (err == ESP_OK) {
-            err = restore(nvs, &saved);
+            err = restore_reading(nvs, &saved);
         }
         if (err != ESP_OK) {
             diagnostics.nvs_errors++;
@@ -464,26 +371,10 @@ void app_main(void)
         }
         initialized = true;
         suspended = true;
-        reading_t backup = recovery_reading;
-        if (backup.level != UINT32_MAX) {
-            if (backup.level > LEVEL_UNKNOWN || recovery_check != count_check(backup.count, backup.level)) {
-                fault = INVALID_STATE;
-            } else if (backup.count >= saved.count) {
-                saved = backup;
-            }
-        }
-        // RTC slow memory survives software and digital-core watchdog resets.
-        // Reconcile the sealed ULP slot with NVS before reloading its binary.
-        if (live_marker == SESSION_MAGIC) {
-            stop_ulp();
-            fault_t live_fault = snapshot(&saved);
-            if (live_fault != HEALTHY) {
-                fault = live_fault;
-            }
-        }
+        fault = reconcile_retained_readings(fault);
     } else if (err == ESP_OK) {
         reading_t persisted;
-        err = restore(nvs, &persisted);
+        err = restore_reading(nvs, &persisted);
         if (err == ESP_OK && persisted.count > saved.count) {
             fault = REGRESSION;
             saved = persisted;
@@ -492,7 +383,8 @@ void app_main(void)
 
     consecutive_traps = trap ? consecutive_traps + 1 : 0;
     if (!suspended && fault == HEALTHY) {
-        fault = trap ? snapshot(&saved) : probe_ulp(&saved);
+        // A trap already tells us the ULP failed. Save its count without waiting.
+        fault = trap ? counter_snapshot(&saved) : counter_probe(&saved);
     }
     if (trap) {
         record_fault(TRAP);
@@ -507,14 +399,16 @@ void app_main(void)
             report.recovery = "STARTED";
         }
     } else {
+        // Allow another controlled restart only after a healthy wake.
         restart_guard = 0;
     }
     if (!suspended) {
-        report.heartbeat = ulp_heartbeat;
+        report.heartbeat = counter_heartbeat();
         report.ulp_uptime_s = now >= ulp_start_time ? now - ulp_start_time : 0;
-        report.gpio = ulp_raw_level;
+        report.gpio = counter_gpio();
     }
 
+    // Save before turning on Wi-Fi. A reset must not roll back a published total.
     saved_check = count_check(saved.count, saved.level);
     if (err == ESP_OK) {
         err = checkpoint(nvs, saved);
@@ -537,22 +431,8 @@ void app_main(void)
         try_report(&report, integrity_fault);
     }
 
-    // A fault signalled while the CPU was reporting cannot wake it again.
     if (!suspended && !release_only) {
-        yield_to_restart();
-        fault = probe_ulp(&saved);
-        if (fault != HEALTHY) {
-            record_fault(fault);
-            suspended = !recover(true);
-            if (err == ESP_OK) {
-                err = checkpoint(nvs, saved);
-                if (err != ESP_OK) {
-                    diagnostics.nvs_errors++;
-                    ESP_LOGE(TAG, "Recovery checkpoint failed: %s", esp_err_to_name(err));
-                }
-            }
-        }
-        saved_check = count_check(saved.count, saved.level);
+        err = check_after_report(nvs, err);
     }
     if (!suspended) {
         ESP_ERROR_CHECK(esp_sleep_enable_ulp_wakeup());
